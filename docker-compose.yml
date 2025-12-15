@@ -1,0 +1,86 @@
+# =============================================================================
+# DOCKER COMPOSE - {{PROJECT_NAME_UPPER}}
+# =============================================================================
+
+version: '3.8'
+
+services:
+  # Development container
+  dev:
+    build:
+      context: .
+      dockerfile: Dockerfile.dev
+    container_name: {{PROJECT_NAME}}-dev
+    volumes:
+      - .:/app
+      - ~/.aws:/root/.aws:ro
+      - pip-cache:/root/.cache/pip
+    environment:
+      - AWS_PROFILE={{PROJECT_NAME}}-dev
+      - AWS_REGION={{AWS_REGION}}
+      - AWS_ENDPOINT_URL=http://localstack:4566
+      - PYTHONPATH=/app
+      - LOG_LEVEL=DEBUG
+    depends_on:
+      - localstack
+    networks:
+      - {{PROJECT_NAME}}-network
+    stdin_open: true
+    tty: true
+    working_dir: /app
+    command: bash
+
+  # LocalStack - Local AWS services
+  localstack:
+    image: localstack/localstack:3.0
+    container_name: {{PROJECT_NAME}}-localstack
+    ports:
+      - "4566:4566"
+    environment:
+      - SERVICES=s3,sts,cloudwatch,logs,glue,events
+      - DEBUG=1
+      - PERSISTENCE=1
+      - DATA_DIR=/var/lib/localstack/data
+      - AWS_DEFAULT_REGION={{AWS_REGION}}
+    volumes:
+      - localstack-data:/var/lib/localstack
+      - ./scripts/localstack-init:/etc/localstack/init/ready.d
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - {{PROJECT_NAME}}-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:4566/_localstack/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Test container
+  test:
+    build:
+      context: .
+      dockerfile: Dockerfile.dev
+    container_name: {{PROJECT_NAME}}-test
+    volumes:
+      - .:/app:ro
+      - test-results:/app/test-results
+    environment:
+      - AWS_ENDPOINT_URL=http://localstack:4566
+      - AWS_ACCESS_KEY_ID=test
+      - AWS_SECRET_ACCESS_KEY=test
+      - AWS_DEFAULT_REGION={{AWS_REGION}}
+      - PYTHONPATH=/app
+    depends_on:
+      localstack:
+        condition: service_healthy
+    networks:
+      - {{PROJECT_NAME}}-network
+    command: pytest tests/ -v --junitxml=/app/test-results/results.xml
+
+networks:
+  {{PROJECT_NAME}}-network:
+    driver: bridge
+
+volumes:
+  pip-cache:
+  localstack-data:
+  test-results:

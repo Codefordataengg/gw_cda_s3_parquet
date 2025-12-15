@@ -1,0 +1,297 @@
+# =============================================================================
+# BITBUCKET PIPELINES - {{PROJECT_NAME_UPPER}}
+# =============================================================================
+#
+# CI/CD Pipeline for {{PROJECT_NAME}}
+# Uses OIDC for secure AWS authentication (no static credentials)
+#
+# TEMPLATE VARIABLES (replaced by create-project.sh):
+#   {{PROJECT_NAME}}              - my-etl-job
+#   {{PROJECT_NAME_UNDERSCORE}}   - my_etl_job
+#   {{AWS_REGION}}                - us-east-1
+#   {{ORG_NAME}}                  - data
+#
+# =============================================================================
+
+image: python:3.11-slim
+
+options:
+  docker: true
+  size: 2x
+
+definitions:
+  caches:
+    pip: ~/.cache/pip
+
+  # ===========================================================================
+  # REUSABLE STEPS
+  # ===========================================================================
+  steps:
+    - step: &lint
+        name: Lint & Format Check
+        caches:
+          - pip
+        script:
+          - pip install -r requirements-dev.txt
+          - black --check --diff src/ tests/
+          - isort --check-only --diff src/ tests/
+          - flake8 src/ tests/
+          - echo "✓ Lint passed"
+
+    - step: &type-check
+        name: Type Check
+        caches:
+          - pip
+        script:
+          - pip install -r requirements-dev.txt
+          - mypy src/
+          - echo "✓ Type check passed"
+
+    - step: &security
+        name: Security Scan
+        caches:
+          - pip
+        script:
+          - pip install -r requirements-dev.txt
+          - bandit -r src/ -ll
+          - safety check || true
+          - echo "✓ Security scan passed"
+
+    - step: &unit-tests
+        name: Unit Tests
+        caches:
+          - pip
+        script:
+          - pip install -r requirements.txt -r requirements-dev.txt
+          - pytest tests/unit/ -v --cov=src --cov-report=xml
+          - echo "✓ Unit tests passed"
+        artifacts:
+          - coverage.xml
+
+    - step: &integration-tests
+        name: Integration Tests
+        caches:
+          - pip
+        services:
+          - localstack
+        script:
+          - pip install -r requirements.txt -r requirements-dev.txt
+          - ./scripts/wait-for-localstack.sh
+          - pytest tests/integration/ -v
+          - echo "✓ Integration tests passed"
+
+    - step: &build
+        name: Build Package
+        caches:
+          - pip
+        script:
+          - pip install -r requirements.txt build
+          - python -m build
+          - mkdir -p dist/glue
+          - cp src/*.py dist/glue/
+          - cp -r config/ dist/glue/ 2>/dev/null || true
+          - cd dist/glue && zip -r ../{{PROJECT_NAME_UNDERSCORE}}_package.zip .
+          - echo "✓ Build complete"
+        artifacts:
+          - dist/**
+
+    - step: &upload-s3
+        name: Upload to S3
+        script:
+          - pip install awscli
+          - aws s3 cp dist/{{PROJECT_NAME_UNDERSCORE}}_package.zip s3://${GLUE_SCRIPTS_BUCKET}/scripts/{{PROJECT_NAME}}/
+          - aws s3 cp dist/glue/main.py s3://${GLUE_SCRIPTS_BUCKET}/scripts/{{PROJECT_NAME}}/
+          - aws s3 sync deploy/cloudformation/ s3://${TEMPLATES_BUCKET}/cloudformation/
+          - echo "✓ Upload complete"
+
+    - step: &deploy-dev
+        name: Deploy to DEV
+        deployment: development
+        trigger: automatic
+        script:
+          - pip install awscli
+          - |
+            aws cloudformation deploy \
+              --stack-name {{PROJECT_NAME}}-dev \
+              --template-file deploy/cloudformation/00-master-stack.yaml \
+              --parameter-overrides file://deploy/cloudformation/params-dev.json \
+              --capabilities CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND \
+              --no-fail-on-empty-changeset
+          - echo "✓ DEV deployment complete"
+
+    - step: &deploy-staging
+        name: Deploy to STAGING
+        deployment: staging
+        trigger: automatic
+        script:
+          - pip install awscli
+          - |
+            aws cloudformation deploy \
+              --stack-name {{PROJECT_NAME}}-staging \
+              --template-file deploy/cloudformation/00-master-stack.yaml \
+              --parameter-overrides file://deploy/cloudformation/params-staging.json \
+              --capabilities CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND \
+              --no-fail-on-empty-changeset
+          - echo "✓ STAGING deployment complete"
+
+    - step: &deploy-prod
+        name: Deploy to PRODUCTION
+        deployment: production
+        trigger: manual
+        script:
+          - pip install awscli
+          - |
+            aws cloudformation deploy \
+              --stack-name {{PROJECT_NAME}}-prod \
+              --template-file deploy/cloudformation/00-master-stack.yaml \
+              --parameter-overrides file://deploy/cloudformation/params-prod.json \
+              --capabilities CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND \
+              --no-fail-on-empty-changeset
+          - echo "✓ PRODUCTION deployment complete"
+
+    - step: &notify
+        name: Notify
+        script:
+          - |
+            if [ -n "$SLACK_WEBHOOK_URL" ]; then
+              curl -X POST -H 'Content-type: application/json' \
+                --data "{\"text\": \"✅ {{PROJECT_NAME}} deployed to ${BITBUCKET_DEPLOYMENT_ENVIRONMENT}\"}" \
+                $SLACK_WEBHOOK_URL
+            fi
+
+  # ===========================================================================
+  # SERVICES
+  # ===========================================================================
+  services:
+    localstack:
+      image: localstack/localstack:3.0
+      variables:
+        SERVICES: s3,sts,cloudwatch,logs,glue
+        DEBUG: 1
+      memory: 2048
+
+# =============================================================================
+# PIPELINES
+# =============================================================================
+pipelines:
+  # Pull Requests
+  pull-requests:
+    '**':
+      - parallel:
+          - step: *lint
+          - step: *type-check
+          - step: *security
+      - step: *unit-tests
+      - step: *integration-tests
+
+  # Branches
+  branches:
+    'feature/*':
+      - parallel:
+          - step: *lint
+          - step: *type-check
+      - step: *unit-tests
+
+    'develop':
+      - parallel:
+          - step: *lint
+          - step: *type-check
+          - step: *security
+      - step: *unit-tests
+      - step: *integration-tests
+      - step: *build
+      - step:
+          <<: *upload-s3
+          oidc: true
+          script:
+            - pipe: atlassian/aws-oidc-connect:1.0.0
+              variables:
+                AWS_ROLE_ARN: $AWS_ROLE_ARN_DEV
+                AWS_REGION: $AWS_REGION
+            - pip install awscli
+            - aws s3 cp dist/{{PROJECT_NAME_UNDERSCORE}}_package.zip s3://${GLUE_SCRIPTS_BUCKET}/scripts/{{PROJECT_NAME}}/
+      - step:
+          <<: *deploy-dev
+          oidc: true
+          script:
+            - pipe: atlassian/aws-oidc-connect:1.0.0
+              variables:
+                AWS_ROLE_ARN: $AWS_ROLE_ARN_DEV
+                AWS_REGION: $AWS_REGION
+            - pip install awscli
+            - aws cloudformation deploy --stack-name {{PROJECT_NAME}}-dev --template-file deploy/cloudformation/00-master-stack.yaml --parameter-overrides file://deploy/cloudformation/params-dev.json --capabilities CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND --no-fail-on-empty-changeset
+      - step: *notify
+
+    'release/*':
+      - parallel:
+          - step: *lint
+          - step: *type-check
+          - step: *security
+      - step: *unit-tests
+      - step: *integration-tests
+      - step: *build
+      - step:
+          <<: *deploy-staging
+          oidc: true
+          script:
+            - pipe: atlassian/aws-oidc-connect:1.0.0
+              variables:
+                AWS_ROLE_ARN: $AWS_ROLE_ARN_STAGING
+                AWS_REGION: $AWS_REGION
+            - pip install awscli
+            - aws cloudformation deploy --stack-name {{PROJECT_NAME}}-staging --template-file deploy/cloudformation/00-master-stack.yaml --parameter-overrides file://deploy/cloudformation/params-staging.json --capabilities CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND --no-fail-on-empty-changeset
+      - step: *notify
+
+    'main':
+      - parallel:
+          - step: *lint
+          - step: *type-check
+          - step: *security
+      - step: *unit-tests
+      - step: *integration-tests
+      - step: *build
+      - step:
+          <<: *deploy-prod
+          oidc: true
+          script:
+            - pipe: atlassian/aws-oidc-connect:1.0.0
+              variables:
+                AWS_ROLE_ARN: $AWS_ROLE_ARN_PROD
+                AWS_REGION: $AWS_REGION
+            - pip install awscli
+            - aws cloudformation deploy --stack-name {{PROJECT_NAME}}-prod --template-file deploy/cloudformation/00-master-stack.yaml --parameter-overrides file://deploy/cloudformation/params-prod.json --capabilities CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND --no-fail-on-empty-changeset
+      - step: *notify
+      - step:
+          name: Tag Release
+          script:
+            - VERSION=$(cat VERSION)
+            - git tag -a "v${VERSION}" -m "Release ${VERSION}"
+            - git push origin "v${VERSION}"
+
+  # Custom Pipelines
+  custom:
+    deploy-to-env:
+      - variables:
+          - name: ENVIRONMENT
+            default: dev
+            allowed-values:
+              - dev
+              - staging
+              - prod
+      - step: *build
+      - step:
+          name: Deploy to $ENVIRONMENT
+          oidc: true
+          script:
+            - |
+              case $ENVIRONMENT in
+                dev) ROLE=$AWS_ROLE_ARN_DEV ;;
+                staging) ROLE=$AWS_ROLE_ARN_STAGING ;;
+                prod) ROLE=$AWS_ROLE_ARN_PROD ;;
+              esac
+            - pipe: atlassian/aws-oidc-connect:1.0.0
+              variables:
+                AWS_ROLE_ARN: $ROLE
+                AWS_REGION: $AWS_REGION
+            - pip install awscli
+            - aws cloudformation deploy --stack-name {{PROJECT_NAME}}-${ENVIRONMENT} --template-file deploy/cloudformation/00-master-stack.yaml --parameter-overrides file://deploy/cloudformation/params-${ENVIRONMENT}.json --capabilities CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND --no-fail-on-empty-changeset

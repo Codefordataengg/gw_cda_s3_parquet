@@ -1,0 +1,159 @@
+# Guidewire CDA S3 Copy Job Configuration
+# config/config.yaml
+
+# Job identification
+job:
+  name: "guidewire-s3-copy-job"
+  version: "1.0.0"
+  description: "Cross-account S3 file copy from Guidewire CDA to AWS"
+
+# S3 Configuration
+s3:
+  source:
+    # These are typically overridden by job parameters
+    bucket: "${SOURCE_BUCKET}"
+    # Optional prefix filter for source files
+    prefix_filter: ""
+    
+  target:
+    bucket: "${TARGET_BUCKET}"
+    # Prefix to add to all copied files
+    prefix: "guidewire/"
+    # Storage class for copied objects
+    storage_class: "STANDARD"  # Options: STANDARD, STANDARD_IA, INTELLIGENT_TIERING, GLACIER
+    
+  # Cross-account configuration
+  cross_account:
+    role_arn: "${CROSS_ACCOUNT_ROLE_ARN}"
+    # Session duration in seconds (max 3600 for chained roles)
+    session_duration: 3600
+    external_id: ""  # Optional external ID for role assumption
+
+  # Copy operation settings
+  copy:
+    # Use multipart copy for files larger than this (bytes)
+    multipart_threshold: 104857600  # 100 MB
+    # Chunk size for multipart copy (bytes)
+    multipart_chunksize: 104857600  # 100 MB
+    # Maximum concurrent transfers
+    max_concurrency: 10
+    # Verify checksum after copy
+    verify_checksum: true
+    # Server-side encryption
+    server_side_encryption: "AES256"  # Options: AES256, aws:kms
+    # KMS key ID (required if using aws:kms)
+    kms_key_id: ""
+
+# Retry Configuration
+retry:
+  # Maximum number of retry attempts
+  max_attempts: 3
+  # Base delay for exponential backoff (seconds)
+  base_delay: 1
+  # Maximum delay between retries (seconds)
+  max_delay: 60
+  # Exponential backoff multiplier
+  multiplier: 2
+  # Jitter range (0.0 to 1.0) to add randomness
+  jitter: 0.1
+  # Retryable error codes
+  retryable_errors:
+    - "SlowDown"
+    - "ServiceUnavailable"
+    - "InternalError"
+    - "RequestTimeout"
+    - "RequestTimeTooSkewed"
+    - "ThrottlingException"
+    - "Throttling"
+    - "ProvisionedThroughputExceededException"
+
+# Processing Configuration
+processing:
+  # Maximum files to process in a single batch
+  batch_size: 100
+  # Timeout for individual file copy (seconds)
+  file_timeout: 300
+  # Overall job timeout (seconds)
+  job_timeout: 3600
+  # Continue processing on individual file failures
+  continue_on_error: true
+  # Track processed files to enable resume
+  enable_checkpointing: false
+  # Checkpoint file location (S3 path)
+  checkpoint_path: "s3://${TARGET_BUCKET}/checkpoints/"
+
+# Event Configuration
+event:
+  # Expected event source
+  source: "guidewire.cda"
+  # Expected event detail type
+  detail_type: "streamingfileprocessed"
+  # Required fields in event payload
+  required_fields:
+    - "files"
+    - "tableName"
+    - "timestamp"
+  # Optional fields to extract
+  optional_fields:
+    - "rowCount"
+    - "schemaVersion"
+    - "manifestId"
+
+# Metrics Configuration
+metrics:
+  # Enable CloudWatch metrics
+  enabled: true
+  # Namespace for custom metrics
+  namespace: "Guidewire/S3Copy"
+  # Dimensions to add to all metrics
+  dimensions:
+    Environment: "${ENVIRONMENT:production}"
+    JobName: "guidewire-s3-copy-job"
+  # Metrics to collect
+  collect:
+    - "FilesProcessed"
+    - "FilesFailed"
+    - "TotalRowsProcessed"
+    - "ProcessingDuration"
+    - "BytesCopied"
+
+# Logging Configuration
+logging:
+  # Log level: DEBUG, INFO, WARNING, ERROR, CRITICAL
+  level: "${LOG_LEVEL:INFO}"
+  # Output format: json, text
+  format: "json"
+  # Include stack traces in error logs
+  include_stacktrace: true
+  # Correlation ID header name
+  correlation_id_header: "x-correlation-id"
+  # Fields to redact from logs
+  redact_fields:
+    - "password"
+    - "secret"
+    - "token"
+    - "api_key"
+
+# Alerting Configuration
+alerting:
+  # SNS topic for failure notifications
+  sns_topic_arn: "${ALERT_SNS_TOPIC_ARN:}"
+  # Failure threshold before alerting
+  failure_threshold: 10
+  # Alert on job start
+  alert_on_start: false
+  # Alert on job completion
+  alert_on_completion: true
+  # Alert on individual file failures
+  alert_on_file_failure: false
+
+# Dead Letter Queue Configuration
+dlq:
+  # Enable DLQ for failed events
+  enabled: true
+  # SQS queue URL for failed events
+  queue_url: "${DLQ_QUEUE_URL:}"
+  # Include full event payload in DLQ message
+  include_payload: true
+  # Message retention in seconds
+  retention_seconds: 1209600  # 14 days

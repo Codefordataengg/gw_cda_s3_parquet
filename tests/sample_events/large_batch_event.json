@@ -1,0 +1,30 @@
+{
+  "version": "0",
+  "id": "event-500-files-test",
+  "detail-type": "streamingfileprocessed",
+  "source": "guidewire.cda",
+  "account": "123456789012",
+  "time": "2024-01-15T10:30:00Z",
+  "region": "us-east-1",
+  "detail": {
+    "eventId": "evt-large-batch-001",
+    "eventType": "streamingfileprocessed",
+    "timestamp": "2024-01-15T10:30:00Z",
+    "tableName": "cc_claim",
+    "schemaVersion": "2.0.0",
+    "manifestId": "manifest-large-20240115",
+    "files": [
+      {"fileName": "part-00000.parquet", "filePath": "cc_claim/year=2024/month=01/part-00000.parquet", "rowCount": 1250, "fileSize": 5242880},
+      {"fileName": "part-00001.parquet", "filePath": "cc_claim/year=2024/month=01/part-00001.parquet", "rowCount": 1180, "fileSize": 4980736},
+      {"fileName": "part-00002.parquet", "filePath": "cc_claim/year=2024/month=01/part-00002.parquet", "rowCount": 1320, "fileSize": 5505024},
+      {"fileName": "part-00003.parquet", "filePath": "cc_claim/year=2024/month=01/part-00003.parquet", "rowCount": 1100, "fileSize": 4718592},
+      {"fileName": "part-00004.parquet", "filePath": "cc_claim/year=2024/month=01/part-00004.parquet", "rowCount": 1450, "fileSize": 6029312},
+      {"fileName": "part-00005.parquet", "filePath": "cc_claim/year=2024/month=01/part-00005.parquet", "rowCount": 1200, "fileSize": 5000000},
+      {"fileName": "part-00006.parquet", "filePath": "cc_claim/year=2024/month=01/part-00006.parquet", "rowCount": 1350, "fileSize": 5600000},
+      {"fileName": "part-00007.parquet", "filePath": "cc_claim/year=2024/month=01/part-00007.parquet", "rowCount": 1150, "fileSize": 4800000},
+      {"fileName": "part-00008.parquet", "filePath": "cc_claim/year=2024/month=01/part-00008.parquet", "rowCount": 1400, "fileSize": 5800000},
+      {"fileName": "part-00009.parquet", "filePath": "cc_claim/year=2024/month=01/part-00009.parquet", "rowCount": 1280, "fileSize": 5300000}
+    ],
+    "_comment": "This is a truncated sample. In production, this would contain 500 files. Use the generate_sample_event.py script to generate a full 500-file event."
+  }
+}

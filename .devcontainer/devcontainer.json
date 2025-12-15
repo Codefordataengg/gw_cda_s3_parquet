@@ -1,0 +1,96 @@
+{
+  // ==========================================================================
+  // DEV CONTAINER CONFIGURATION
+  // ==========================================================================
+  //
+  // VS Code Dev Containers provide a consistent development environment
+  // All developers get the same tools, dependencies, and configuration
+  //
+  // Usage: Open project in VS Code → "Reopen in Container"
+  //
+  // ==========================================================================
+  
+  "name": "Guidewire CDA S3 Copy Pipeline",
+  
+  // Use Dockerfile for development
+  "build": {
+    "dockerfile": "../Dockerfile.dev",
+    "context": ".."
+  },
+  
+  // Or use docker-compose
+  // "dockerComposeFile": "../docker-compose.yml",
+  // "service": "dev",
+  // "workspaceFolder": "/app",
+  
+  // Container settings
+  "containerEnv": {
+    "PYTHONPATH": "/app",
+    "AWS_PROFILE": "{{PROJECT_NAME}}-dev",
+    "LOG_LEVEL": "DEBUG"
+  },
+  
+  // Mount points
+  "mounts": [
+    // Mount AWS credentials (read-only)
+    "source=${localEnv:HOME}/.aws,target=/root/.aws,type=bind,readonly",
+    // Persist pip cache
+    "source=guidewire-pip-cache,target=/root/.cache/pip,type=volume"
+  ],
+  
+  // Run when container is created
+  "postCreateCommand": "pip install -r requirements.txt -r requirements-dev.txt && pre-commit install",
+  
+  // Features to add to the container
+  "features": {
+    "ghcr.io/devcontainers/features/aws-cli:1": {},
+    "ghcr.io/devcontainers/features/docker-in-docker:2": {},
+    "ghcr.io/devcontainers/features/git:1": {}
+  },
+  
+  // VS Code extensions to install
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        // Python
+        "ms-python.python",
+        "ms-python.vscode-pylance",
+        "ms-python.black-formatter",
+        "ms-python.isort",
+        
+        // Docker
+        "ms-azuretools.vscode-docker",
+        
+        // AWS
+        "amazonwebservices.aws-toolkit-vscode",
+        
+        // Git
+        "eamodio.gitlens",
+        
+        // YAML/JSON
+        "redhat.vscode-yaml",
+        "esbenp.prettier-vscode",
+        
+        // Others
+        "tamasfe.even-better-toml",
+        "usernamehw.errorlens",
+        "streetsidesoftware.code-spell-checker"
+      ],
+      "settings": {
+        "python.defaultInterpreterPath": "/usr/local/bin/python",
+        "python.linting.enabled": true,
+        "python.linting.flake8Enabled": true,
+        "python.testing.pytestEnabled": true
+      }
+    }
+  },
+  
+  // Forward ports
+  "forwardPorts": [
+    4566,  // LocalStack
+    5000   // Moto
+  ],
+  
+  // Remote user (non-root recommended, but some tools need root)
+  "remoteUser": "root"
+}

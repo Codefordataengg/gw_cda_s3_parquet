@@ -1,0 +1,144 @@
+# Logging Configuration
+# config/logging_config.yaml
+
+version: 1
+disable_existing_loggers: false
+
+formatters:
+  json:
+    class: pythonjsonlogger.jsonlogger.JsonFormatter
+    format: "%(timestamp)s %(level)s %(name)s %(correlation_id)s %(message)s"
+    datefmt: "%Y-%m-%dT%H:%M:%S%z"
+    json_ensure_ascii: false
+    json_indent: null  # No indentation for production
+    static_fields:
+      service: "guidewire-s3-copy-job"
+      version: "1.0.0"
+
+  standard:
+    format: "%(asctime)s | %(levelname)-8s | %(name)s | %(correlation_id)s | %(message)s"
+    datefmt: "%Y-%m-%d %H:%M:%S"
+
+  detailed:
+    format: "%(asctime)s | %(levelname)-8s | %(name)s | %(funcName)s:%(lineno)d | %(correlation_id)s | %(message)s"
+    datefmt: "%Y-%m-%d %H:%M:%S"
+
+filters:
+  correlation_filter:
+    (): src.logger.CorrelationIdFilter
+
+handlers:
+  console:
+    class: logging.StreamHandler
+    level: DEBUG
+    formatter: json
+    filters:
+      - correlation_filter
+    stream: ext://sys.stdout
+
+  error_console:
+    class: logging.StreamHandler
+    level: ERROR
+    formatter: json
+    filters:
+      - correlation_filter
+    stream: ext://sys.stderr
+
+loggers:
+  # Main application logger
+  guidewire_s3_copy:
+    level: INFO
+    handlers:
+      - console
+      - error_console
+    propagate: false
+
+  # S3 operations logger
+  s3_operations:
+    level: INFO
+    handlers:
+      - console
+      - error_console
+    propagate: false
+
+  # Event parser logger
+  event_parser:
+    level: INFO
+    handlers:
+      - console
+    propagate: false
+
+  # Metrics logger
+  metrics:
+    level: INFO
+    handlers:
+      - console
+    propagate: false
+
+  # Retry handler logger
+  retry_handler:
+    level: INFO
+    handlers:
+      - console
+    propagate: false
+
+  # Boto3 and botocore loggers (reduce noise)
+  boto3:
+    level: WARNING
+    handlers:
+      - console
+    propagate: false
+
+  botocore:
+    level: WARNING
+    handlers:
+      - console
+    propagate: false
+
+  urllib3:
+    level: WARNING
+    handlers:
+      - console
+    propagate: false
+
+root:
+  level: INFO
+  handlers:
+    - console
+    - error_console
+
+# Log field mappings for structured logging
+field_mappings:
+  timestamp: "timestamp"
+  level: "level"
+  logger: "logger_name"
+  message: "message"
+  correlation_id: "correlation_id"
+  
+# Context fields to include in all log entries
+context_fields:
+  - job_run_id
+  - table_name
+  - source_bucket
+  - target_bucket
+  - file_count
+  - batch_id
+
+# Sensitive fields to mask in logs
+sensitive_fields:
+  - password
+  - secret
+  - token
+  - api_key
+  - access_key
+  - secret_key
+  - credentials
+  - authorization
+
+# Log sampling configuration (for high-volume environments)
+sampling:
+  enabled: false
+  # Sample 1 in N log entries for DEBUG level
+  debug_sample_rate: 10
+  # Sample 1 in N log entries for INFO level
+  info_sample_rate: 1

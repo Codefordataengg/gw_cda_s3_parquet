@@ -1,0 +1,352 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: |
+  Master Stack for Guidewire CDA S3 Copy Pipeline
+  
+  This template deploys ALL resources as nested stacks:
+  - IAM Roles and Policies
+  - Glue Job
+  - Step Functions (optional)
+  - Glue Workflow (optional)
+  - EventBridge Rules
+  
+  Alternatively, you can deploy each template individually in order:
+  1. 01-iam-roles-policies.yaml
+  2. 02-glue-job.yaml
+  3. 03-step-functions.yaml (if using Step Functions)
+  4. 04-glue-workflow.yaml (if using Glue Workflow)
+  5. 05-eventbridge-rules.yaml
+
+# =============================================================================
+# METADATA
+# =============================================================================
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: "Environment Configuration"
+        Parameters:
+          - Environment
+          - TemplatesBucketName
+      - Label:
+          default: "Account Configuration"
+        Parameters:
+          - GuidewireAccountId
+          - GuidewireCrossAccountRoleName
+      - Label:
+          default: "S3 Configuration"
+        Parameters:
+          - SourceBucketName
+          - TargetBucketName
+          - GlueScriptsBucketName
+          - TargetPrefix
+      - Label:
+          default: "Orchestration Configuration"
+        Parameters:
+          - OrchestrationMethod
+      - Label:
+          default: "Job Configuration"
+        Parameters:
+          - MaxRetries
+          - JobTimeout
+          - MaxConcurrentRuns
+          - ContinueOnError
+      - Label:
+          default: "Alerting Configuration"
+        Parameters:
+          - AlertEmailAddress
+    
+    ParameterLabels:
+      Environment:
+        default: "Environment (dev/staging/prod)"
+      TemplatesBucketName:
+        default: "S3 Bucket containing CloudFormation templates"
+      GuidewireAccountId:
+        default: "Guidewire AWS Account ID"
+      OrchestrationMethod:
+        default: "Orchestration method (step-functions, glue-workflow, or both)"
+
+# =============================================================================
+# PARAMETERS
+# =============================================================================
+Parameters:
+  Environment:
+    Type: String
+    Description: Environment name
+    Default: dev
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+
+  TemplatesBucketName:
+    Type: String
+    Description: S3 bucket containing the CloudFormation templates for nested stacks
+
+  GuidewireAccountId:
+    Type: String
+    Description: The AWS Account ID where Guidewire CDA S3 bucket resides
+    AllowedPattern: '^\d{12}$'
+
+  GuidewireCrossAccountRoleName:
+    Type: String
+    Description: Name of the IAM role in Guidewire's account
+    Default: GuidewireCDAAccessRole
+
+  SourceBucketName:
+    Type: String
+    Description: Guidewire CDA source S3 bucket name
+
+  TargetBucketName:
+    Type: String
+    Description: Target S3 bucket name for copied files
+
+  GlueScriptsBucketName:
+    Type: String
+    Description: S3 bucket containing Glue job scripts
+
+  TargetPrefix:
+    Type: String
+    Description: Prefix for files in target bucket
+    Default: guidewire/
+
+  OrchestrationMethod:
+    Type: String
+    Description: Which orchestration method to use
+    Default: both
+    AllowedValues:
+      - step-functions
+      - glue-workflow
+      - both
+
+  MaxRetries:
+    Type: Number
+    Description: Maximum retry attempts
+    Default: 3
+
+  JobTimeout:
+    Type: Number
+    Description: Job timeout in minutes
+    Default: 60
+
+  MaxConcurrentRuns:
+    Type: Number
+    Description: Maximum concurrent runs
+    Default: 5
+
+  ContinueOnError:
+    Type: String
+    Description: Continue on file errors
+    Default: 'true'
+
+  AlertEmailAddress:
+    Type: String
+    Description: Email for alerts (optional)
+    Default: ''
+
+# =============================================================================
+# CONDITIONS
+# =============================================================================
+Conditions:
+  UseStepFunctions: !Or
+    - !Equals [!Ref OrchestrationMethod, 'step-functions']
+    - !Equals [!Ref OrchestrationMethod, 'both']
+  
+  UseGlueWorkflow: !Or
+    - !Equals [!Ref OrchestrationMethod, 'glue-workflow']
+    - !Equals [!Ref OrchestrationMethod, 'both']
+
+# =============================================================================
+# RESOURCES - NESTED STACKS
+# =============================================================================
+Resources:
+
+  # ===========================================================================
+  # STACK 1: IAM ROLES AND POLICIES
+  # ===========================================================================
+  IAMStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: !Sub 'https://${TemplatesBucketName}.s3.amazonaws.com/cloudformation/01-iam-roles-policies.yaml'
+      Parameters:
+        Environment: !Ref Environment
+        GuidewireAccountId: !Ref GuidewireAccountId
+        GuidewireCrossAccountRoleName: !Ref GuidewireCrossAccountRoleName
+        TargetS3BucketName: !Ref TargetBucketName
+        GlueScriptsBucketName: !Ref GlueScriptsBucketName
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: GuidewireCDA
+        - Key: StackType
+          Value: IAM
+
+  # ===========================================================================
+  # STACK 2: GLUE JOB
+  # ===========================================================================
+  GlueJobStack:
+    Type: AWS::CloudFormation::Stack
+    DependsOn: IAMStack
+    Properties:
+      TemplateURL: !Sub 'https://${TemplatesBucketName}.s3.amazonaws.com/cloudformation/02-glue-job.yaml'
+      Parameters:
+        Environment: !Ref Environment
+        IAMStackName: !GetAtt IAMStack.Outputs.StackName
+        SourceBucketName: !Ref SourceBucketName
+        TargetBucketName: !Ref TargetBucketName
+        GlueScriptsBucketName: !Ref GlueScriptsBucketName
+        TargetPrefix: !Ref TargetPrefix
+        CrossAccountRoleArn: !Sub 'arn:aws:iam::${GuidewireAccountId}:role/${GuidewireCrossAccountRoleName}'
+        MaxRetries: !Ref MaxRetries
+        JobTimeout: !Ref JobTimeout
+        MaxConcurrentRuns: !Ref MaxConcurrentRuns
+        ContinueOnError: !Ref ContinueOnError
+        AlertEmailAddress: !Ref AlertEmailAddress
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: GuidewireCDA
+        - Key: StackType
+          Value: GlueJob
+
+  # ===========================================================================
+  # STACK 3: STEP FUNCTIONS (Optional)
+  # ===========================================================================
+  StepFunctionsStack:
+    Type: AWS::CloudFormation::Stack
+    Condition: UseStepFunctions
+    DependsOn: GlueJobStack
+    Properties:
+      TemplateURL: !Sub 'https://${TemplatesBucketName}.s3.amazonaws.com/cloudformation/03-step-functions.yaml'
+      Parameters:
+        Environment: !Ref Environment
+        IAMStackName: !GetAtt IAMStack.Outputs.StackName
+        GlueJobStackName: !GetAtt GlueJobStack.Outputs.StackName
+        StateMachineType: STANDARD
+        LogLevel: ERROR
+        AlertTopicArn: !If
+          - !Not [!Equals [!Ref AlertEmailAddress, '']]
+          - !GetAtt GlueJobStack.Outputs.AlertTopicArn
+          - ''
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: GuidewireCDA
+        - Key: StackType
+          Value: StepFunctions
+
+  # ===========================================================================
+  # STACK 4: GLUE WORKFLOW (Optional)
+  # ===========================================================================
+  GlueWorkflowStack:
+    Type: AWS::CloudFormation::Stack
+    Condition: UseGlueWorkflow
+    DependsOn: GlueJobStack
+    Properties:
+      TemplateURL: !Sub 'https://${TemplatesBucketName}.s3.amazonaws.com/cloudformation/04-glue-workflow.yaml'
+      Parameters:
+        Environment: !Ref Environment
+        IAMStackName: !GetAtt IAMStack.Outputs.StackName
+        GlueJobStackName: !GetAtt GlueJobStack.Outputs.StackName
+        MaxConcurrentRuns: !Ref MaxConcurrentRuns
+        SourceBucketName: !Ref SourceBucketName
+        TargetBucketName: !Ref TargetBucketName
+        CrossAccountRoleArn: !Sub 'arn:aws:iam::${GuidewireAccountId}:role/${GuidewireCrossAccountRoleName}'
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: GuidewireCDA
+        - Key: StackType
+          Value: GlueWorkflow
+
+  # ===========================================================================
+  # STACK 5: EVENTBRIDGE RULES
+  # ===========================================================================
+  EventBridgeStack:
+    Type: AWS::CloudFormation::Stack
+    DependsOn:
+      - IAMStack
+      - GlueJobStack
+    Properties:
+      TemplateURL: !Sub 'https://${TemplatesBucketName}.s3.amazonaws.com/cloudformation/05-eventbridge-rules.yaml'
+      Parameters:
+        Environment: !Ref Environment
+        IAMStackName: !GetAtt IAMStack.Outputs.StackName
+        OrchestrationMethod: !Ref OrchestrationMethod
+        StepFunctionsStackName: !If
+          - UseStepFunctions
+          - !GetAtt StepFunctionsStack.Outputs.StackName
+          - ''
+        GlueWorkflowStackName: !If
+          - UseGlueWorkflow
+          - !GetAtt GlueWorkflowStack.Outputs.StackName
+          - ''
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: GuidewireCDA
+        - Key: StackType
+          Value: EventBridge
+
+# =============================================================================
+# OUTPUTS
+# =============================================================================
+Outputs:
+  # IAM Outputs
+  GlueJobRoleArn:
+    Description: ARN of the Glue Job Execution Role
+    Value: !GetAtt IAMStack.Outputs.GlueJobExecutionRoleArn
+
+  # Glue Job Outputs
+  GlueJobName:
+    Description: Name of the Glue Job
+    Value: !GetAtt GlueJobStack.Outputs.GlueJobName
+
+  GlueJobArn:
+    Description: ARN of the Glue Job
+    Value: !GetAtt GlueJobStack.Outputs.GlueJobArn
+
+  # Step Functions Outputs (Conditional)
+  StepFunctionsArn:
+    Description: ARN of the Step Functions State Machine
+    Condition: UseStepFunctions
+    Value: !GetAtt StepFunctionsStack.Outputs.StateMachineArn
+
+  StepFunctionsConsoleUrl:
+    Description: URL to Step Functions console
+    Condition: UseStepFunctions
+    Value: !GetAtt StepFunctionsStack.Outputs.ConsoleUrl
+
+  # Glue Workflow Outputs (Conditional)
+  GlueWorkflowName:
+    Description: Name of the Glue Workflow
+    Condition: UseGlueWorkflow
+    Value: !GetAtt GlueWorkflowStack.Outputs.WorkflowName
+
+  GlueWorkflowLambdaArn:
+    Description: ARN of the Lambda that starts the workflow
+    Condition: UseGlueWorkflow
+    Value: !GetAtt GlueWorkflowStack.Outputs.LambdaFunctionArn
+
+  GlueWorkflowConsoleUrl:
+    Description: URL to Glue Workflow console
+    Condition: UseGlueWorkflow
+    Value: !GetAtt GlueWorkflowStack.Outputs.ConsoleUrl
+
+  # EventBridge Outputs
+  DeadLetterQueueUrl:
+    Description: URL of the Dead Letter Queue
+    Value: !GetAtt EventBridgeStack.Outputs.DeadLetterQueueUrl
+
+  # Dashboard
+  DashboardName:
+    Description: CloudWatch Dashboard name
+    Value: !GetAtt GlueJobStack.Outputs.DashboardName
+
+  DashboardUrl:
+    Description: URL to CloudWatch Dashboard
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${GlueJobStack.Outputs.DashboardName}'

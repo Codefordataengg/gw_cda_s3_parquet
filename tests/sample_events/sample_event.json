@@ -1,0 +1,65 @@
+{
+  "version": "0",
+  "id": "12345678-1234-1234-1234-123456789012",
+  "detail-type": "streamingfileprocessed",
+  "source": "guidewire.cda",
+  "account": "123456789012",
+  "time": "2024-01-15T10:30:00Z",
+  "region": "us-east-1",
+  "resources": [],
+  "detail": {
+    "eventId": "evt-abc123def456",
+    "eventType": "streamingfileprocessed",
+    "timestamp": "2024-01-15T10:30:00Z",
+    "tableName": "cc_claim",
+    "schemaVersion": "2.0.0",
+    "manifestId": "manifest-20240115-103000",
+    "files": [
+      {
+        "fileName": "part-00000-abc123.parquet",
+        "filePath": "cc_claim/year=2024/month=01/day=15/part-00000-abc123.parquet",
+        "rowCount": 1250,
+        "fileSize": 5242880,
+        "checksum": "d41d8cd98f00b204e9800998ecf8427e",
+        "partitionValues": {
+          "year": "2024",
+          "month": "01",
+          "day": "15"
+        }
+      },
+      {
+        "fileName": "part-00001-def456.parquet",
+        "filePath": "cc_claim/year=2024/month=01/day=15/part-00001-def456.parquet",
+        "rowCount": 1180,
+        "fileSize": 4980736,
+        "checksum": "e99a18c428cb38d5f260853678922e03"
+      },
+      {
+        "fileName": "part-00002-ghi789.parquet",
+        "filePath": "cc_claim/year=2024/month=01/day=15/part-00002-ghi789.parquet",
+        "rowCount": 1320,
+        "fileSize": 5505024,
+        "checksum": "098f6bcd4621d373cade4e832627b4f6"
+      },
+      {
+        "fileName": "part-00003-jkl012.parquet",
+        "filePath": "cc_claim/year=2024/month=01/day=15/part-00003-jkl012.parquet",
+        "rowCount": 1100,
+        "fileSize": 4718592,
+        "checksum": "5d41402abc4b2a76b9719d911017c592"
+      },
+      {
+        "fileName": "part-00004-mno345.parquet",
+        "filePath": "cc_claim/year=2024/month=01/day=15/part-00004-mno345.parquet",
+        "rowCount": 1450,
+        "fileSize": 6029312,
+        "checksum": "7d793037a0760186574b0282f2f435e7"
+      }
+    ],
+    "metadata": {
+      "sourceSystem": "ClaimCenter",
+      "environment": "production",
+      "processingTimestamp": "2024-01-15T10:29:55Z"
+    }
+  }
+}

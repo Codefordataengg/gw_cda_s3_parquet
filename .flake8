@@ -1,0 +1,39 @@
+[flake8]
+max-line-length = 100
+max-complexity = 15
+select = B,C,E,F,W,T4,B9
+ignore = 
+    # Missing docstring in public module
+    D100,
+    # Missing docstring in public class
+    D101,
+    # Missing docstring in public method
+    D102,
+    # Missing docstring in public function
+    D103,
+    # Missing docstring in public package
+    D104,
+    # Missing docstring in magic method
+    D105,
+    # Line break before binary operator
+    W503,
+    # Line too long (handled by black)
+    E501,
+exclude = 
+    .git,
+    __pycache__,
+    .venv,
+    venv,
+    build,
+    dist,
+    *.egg-info,
+    .eggs,
+    .tox,
+    .mypy_cache,
+    .pytest_cache,
+    docs,
+per-file-ignores =
+    # Imports not at top of file in __init__.py
+    __init__.py:E402,F401
+    # Test files can have longer lines
+    tests/*:E501

@@ -1,0 +1,502 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: |
+  IAM Roles and Policies for Guidewire CDA S3 Copy Pipeline
+  
+  This template creates:
+  - Glue Job Execution Role (for running the Glue job)
+  - Step Functions Execution Role (for Step Functions orchestration)
+  - Lambda Execution Role (for Lambda that starts Glue Workflow)
+  - EventBridge Invocation Role (for EventBridge to invoke targets)
+  
+  Deploy this template FIRST before other templates.
+
+# =============================================================================
+# METADATA - Organizes parameters in the AWS Console
+# =============================================================================
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: "Account Configuration"
+        Parameters:
+          - Environment
+          - GuidewireAccountId
+      - Label:
+          default: "S3 Configuration"
+        Parameters:
+          - TargetS3BucketName
+          - GlueScriptsBucketName
+      - Label:
+          default: "Cross-Account Configuration"
+        Parameters:
+          - GuidewireCrossAccountRoleName
+    ParameterLabels:
+      Environment:
+        default: "Environment (dev/staging/prod)"
+      GuidewireAccountId:
+        default: "Guidewire AWS Account ID"
+      TargetS3BucketName:
+        default: "Target S3 Bucket Name"
+
+# =============================================================================
+# PARAMETERS - Values you provide when creating the stack
+# =============================================================================
+Parameters:
+  Environment:
+    Type: String
+    Description: Environment name (dev, staging, prod)
+    Default: dev
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+
+  GuidewireAccountId:
+    Type: String
+    Description: The AWS Account ID where Guidewire CDA S3 bucket resides
+    AllowedPattern: '^\d{12}$'
+    ConstraintDescription: Must be a valid 12-digit AWS Account ID
+
+  GuidewireCrossAccountRoleName:
+    Type: String
+    Description: Name of the IAM role in Guidewire's account that grants S3 access
+    Default: GuidewireCDAAccessRole
+
+  TargetS3BucketName:
+    Type: String
+    Description: Name of your S3 bucket where files will be copied to
+
+  GlueScriptsBucketName:
+    Type: String
+    Description: Name of S3 bucket containing Glue job scripts
+
+# =============================================================================
+# RESOURCES - The actual IAM roles and policies
+# =============================================================================
+Resources:
+
+  # ===========================================================================
+  # GLUE JOB EXECUTION ROLE
+  # This role is assumed by the Glue job when it runs
+  # ===========================================================================
+  GlueJobExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'guidewire-s3-copy-glue-role-${Environment}'
+      Description: IAM role for Guidewire S3 Copy Glue Job execution
+      
+      # Trust policy - allows Glue service to assume this role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: glue.amazonaws.com
+            Action: sts:AssumeRole
+      
+      # Attach AWS managed policy for basic Glue permissions
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSGlueServiceRole
+      
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: GuidewireCDA
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  # ---------------------------------------------------------------------------
+  # Policy: Cross-Account Role Assumption
+  # Allows Glue job to assume the role in Guidewire's account
+  # ---------------------------------------------------------------------------
+  GlueJobCrossAccountPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub 'guidewire-cross-account-access-${Environment}'
+      Roles:
+        - !Ref GlueJobExecutionRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # Allow assuming the cross-account role in Guidewire's account
+          - Sid: AssumeGuidewireCrossAccountRole
+            Effect: Allow
+            Action:
+              - sts:AssumeRole
+            Resource:
+              - !Sub 'arn:aws:iam::${GuidewireAccountId}:role/${GuidewireCrossAccountRoleName}'
+
+  # ---------------------------------------------------------------------------
+  # Policy: Target S3 Bucket Access
+  # Allows Glue job to write files to our target bucket
+  # ---------------------------------------------------------------------------
+  GlueJobTargetS3Policy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub 'guidewire-target-s3-access-${Environment}'
+      Roles:
+        - !Ref GlueJobExecutionRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # Allow writing to target S3 bucket
+          - Sid: WriteTargetS3Bucket
+            Effect: Allow
+            Action:
+              - s3:PutObject
+              - s3:PutObjectAcl
+              - s3:GetObject
+              - s3:GetObjectVersion
+              - s3:DeleteObject
+              - s3:ListBucket
+              - s3:GetBucketLocation
+              - s3:AbortMultipartUpload
+              - s3:ListMultipartUploadParts
+            Resource:
+              - !Sub 'arn:aws:s3:::${TargetS3BucketName}'
+              - !Sub 'arn:aws:s3:::${TargetS3BucketName}/*'
+
+  # ---------------------------------------------------------------------------
+  # Policy: Glue Scripts Bucket Access
+  # Allows Glue job to read its own scripts
+  # ---------------------------------------------------------------------------
+  GlueJobScriptsBucketPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub 'guidewire-glue-scripts-access-${Environment}'
+      Roles:
+        - !Ref GlueJobExecutionRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # Allow reading Glue job scripts from S3
+          - Sid: ReadGlueScripts
+            Effect: Allow
+            Action:
+              - s3:GetObject
+              - s3:GetObjectVersion
+              - s3:ListBucket
+            Resource:
+              - !Sub 'arn:aws:s3:::${GlueScriptsBucketName}'
+              - !Sub 'arn:aws:s3:::${GlueScriptsBucketName}/*'
+
+  # ---------------------------------------------------------------------------
+  # Policy: CloudWatch Logs Access
+  # Allows Glue job to write logs
+  # ---------------------------------------------------------------------------
+  GlueJobCloudWatchLogsPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub 'guidewire-cloudwatch-logs-${Environment}'
+      Roles:
+        - !Ref GlueJobExecutionRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # Allow creating and writing to CloudWatch Logs
+          - Sid: CloudWatchLogsAccess
+            Effect: Allow
+            Action:
+              - logs:CreateLogGroup
+              - logs:CreateLogStream
+              - logs:PutLogEvents
+              - logs:DescribeLogGroups
+              - logs:DescribeLogStreams
+            Resource:
+              - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws-glue/*'
+              - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws-glue/*:log-stream:*'
+
+  # ---------------------------------------------------------------------------
+  # Policy: CloudWatch Metrics Access
+  # Allows Glue job to publish custom metrics
+  # ---------------------------------------------------------------------------
+  GlueJobCloudWatchMetricsPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub 'guidewire-cloudwatch-metrics-${Environment}'
+      Roles:
+        - !Ref GlueJobExecutionRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # Allow publishing metrics to CloudWatch
+          - Sid: CloudWatchMetricsAccess
+            Effect: Allow
+            Action:
+              - cloudwatch:PutMetricData
+            Resource: '*'
+            Condition:
+              StringEquals:
+                cloudwatch:namespace: Guidewire/S3Copy
+
+  # ===========================================================================
+  # STEP FUNCTIONS EXECUTION ROLE
+  # This role is assumed by Step Functions state machine
+  # ===========================================================================
+  StepFunctionsExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'guidewire-stepfunctions-role-${Environment}'
+      Description: IAM role for Step Functions to orchestrate Guidewire S3 Copy workflow
+      
+      # Trust policy - allows Step Functions to assume this role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: states.amazonaws.com
+            Action: sts:AssumeRole
+      
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: GuidewireCDA
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  # ---------------------------------------------------------------------------
+  # Policy: Step Functions Glue Job Access
+  # Allows Step Functions to start and monitor Glue jobs
+  # ---------------------------------------------------------------------------
+  StepFunctionsGluePolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub 'guidewire-stepfunctions-glue-${Environment}'
+      Roles:
+        - !Ref StepFunctionsExecutionRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # Allow starting and monitoring Glue jobs
+          - Sid: GlueJobAccess
+            Effect: Allow
+            Action:
+              - glue:StartJobRun
+              - glue:GetJobRun
+              - glue:GetJobRuns
+              - glue:BatchStopJobRun
+            Resource:
+              - !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:job/guidewire-s3-copy-job-${Environment}'
+
+  # ---------------------------------------------------------------------------
+  # Policy: Step Functions SNS Access
+  # Allows Step Functions to send failure notifications
+  # ---------------------------------------------------------------------------
+  StepFunctionsSNSPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub 'guidewire-stepfunctions-sns-${Environment}'
+      Roles:
+        - !Ref StepFunctionsExecutionRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # Allow publishing to SNS for alerts
+          - Sid: SNSPublishAccess
+            Effect: Allow
+            Action:
+              - sns:Publish
+            Resource:
+              - !Sub 'arn:aws:sns:${AWS::Region}:${AWS::AccountId}:guidewire-*'
+
+  # ---------------------------------------------------------------------------
+  # Policy: Step Functions CloudWatch Logs
+  # Allows Step Functions to write execution logs
+  # ---------------------------------------------------------------------------
+  StepFunctionsLogsPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub 'guidewire-stepfunctions-logs-${Environment}'
+      Roles:
+        - !Ref StepFunctionsExecutionRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: CloudWatchLogsAccess
+            Effect: Allow
+            Action:
+              - logs:CreateLogDelivery
+              - logs:GetLogDelivery
+              - logs:UpdateLogDelivery
+              - logs:DeleteLogDelivery
+              - logs:ListLogDeliveries
+              - logs:PutResourcePolicy
+              - logs:DescribeResourcePolicies
+              - logs:DescribeLogGroups
+            Resource: '*'
+
+  # ===========================================================================
+  # LAMBDA EXECUTION ROLE (for Glue Workflow trigger)
+  # This role is assumed by Lambda that starts Glue Workflow
+  # ===========================================================================
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'guidewire-lambda-role-${Environment}'
+      Description: IAM role for Lambda function that starts Glue Workflow
+      
+      # Trust policy - allows Lambda to assume this role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      
+      # Attach AWS managed policy for basic Lambda execution
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: GuidewireCDA
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  # ---------------------------------------------------------------------------
+  # Policy: Lambda Glue Workflow Access
+  # Allows Lambda to start Glue Workflows
+  # ---------------------------------------------------------------------------
+  LambdaGlueWorkflowPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub 'guidewire-lambda-glue-workflow-${Environment}'
+      Roles:
+        - !Ref LambdaExecutionRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # Allow starting Glue Workflows
+          - Sid: GlueWorkflowAccess
+            Effect: Allow
+            Action:
+              - glue:StartWorkflowRun
+              - glue:GetWorkflowRun
+              - glue:GetWorkflow
+              - glue:UpdateWorkflow
+            Resource:
+              - !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:workflow/guidewire-cda-copy-workflow-${Environment}'
+          
+          # Allow starting Glue Jobs directly (alternative approach)
+          - Sid: GlueJobAccess
+            Effect: Allow
+            Action:
+              - glue:StartJobRun
+              - glue:GetJobRun
+            Resource:
+              - !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:job/guidewire-s3-copy-job-${Environment}'
+
+  # ===========================================================================
+  # EVENTBRIDGE INVOCATION ROLE
+  # This role allows EventBridge to invoke targets
+  # ===========================================================================
+  EventBridgeInvocationRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'guidewire-eventbridge-role-${Environment}'
+      Description: IAM role for EventBridge to invoke Step Functions and Lambda
+      
+      # Trust policy - allows EventBridge to assume this role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sts:AssumeRole
+      
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: GuidewireCDA
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  # ---------------------------------------------------------------------------
+  # Policy: EventBridge Step Functions Access
+  # Allows EventBridge to start Step Functions executions
+  # ---------------------------------------------------------------------------
+  EventBridgeStepFunctionsPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub 'guidewire-eventbridge-stepfunctions-${Environment}'
+      Roles:
+        - !Ref EventBridgeInvocationRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # Allow starting Step Functions state machine
+          - Sid: StepFunctionsAccess
+            Effect: Allow
+            Action:
+              - states:StartExecution
+            Resource:
+              - !Sub 'arn:aws:states:${AWS::Region}:${AWS::AccountId}:stateMachine:guidewire-s3-copy-workflow-${Environment}'
+
+  # ---------------------------------------------------------------------------
+  # Policy: EventBridge Lambda Access
+  # Allows EventBridge to invoke Lambda functions
+  # ---------------------------------------------------------------------------
+  EventBridgeLambdaPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub 'guidewire-eventbridge-lambda-${Environment}'
+      Roles:
+        - !Ref EventBridgeInvocationRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # Allow invoking Lambda function
+          - Sid: LambdaInvokeAccess
+            Effect: Allow
+            Action:
+              - lambda:InvokeFunction
+            Resource:
+              - !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:guidewire-start-workflow-${Environment}'
+
+# =============================================================================
+# OUTPUTS - Values exported for use by other templates
+# =============================================================================
+Outputs:
+  GlueJobExecutionRoleArn:
+    Description: ARN of the Glue Job Execution Role
+    Value: !GetAtt GlueJobExecutionRole.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-GlueJobExecutionRoleArn'
+
+  GlueJobExecutionRoleName:
+    Description: Name of the Glue Job Execution Role
+    Value: !Ref GlueJobExecutionRole
+    Export:
+      Name: !Sub '${AWS::StackName}-GlueJobExecutionRoleName'
+
+  StepFunctionsExecutionRoleArn:
+    Description: ARN of the Step Functions Execution Role
+    Value: !GetAtt StepFunctionsExecutionRole.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-StepFunctionsExecutionRoleArn'
+
+  LambdaExecutionRoleArn:
+    Description: ARN of the Lambda Execution Role
+    Value: !GetAtt LambdaExecutionRole.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-LambdaExecutionRoleArn'
+
+  EventBridgeInvocationRoleArn:
+    Description: ARN of the EventBridge Invocation Role
+    Value: !GetAtt EventBridgeInvocationRole.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-EventBridgeInvocationRoleArn'
+
+  GuidewireCrossAccountRoleArn:
+    Description: ARN of the Cross-Account Role in Guidewire's account (for reference)
+    Value: !Sub 'arn:aws:iam::${GuidewireAccountId}:role/${GuidewireCrossAccountRoleName}'
+    Export:
+      Name: !Sub '${AWS::StackName}-GuidewireCrossAccountRoleArn'

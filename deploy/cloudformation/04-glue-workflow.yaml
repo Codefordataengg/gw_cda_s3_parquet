@@ -1,0 +1,458 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: |
+  AWS Glue Workflow and Triggers for Guidewire CDA S3 Copy Pipeline
+  
+  This template creates:
+  - Glue Workflow for orchestrating the job
+  - Glue Triggers (On-Demand and Conditional)
+  - Lambda Function to start the workflow from EventBridge
+  
+  Prerequisites: Deploy 01-iam-roles-policies.yaml and 02-glue-job.yaml first
+
+# =============================================================================
+# METADATA
+# =============================================================================
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: "Environment Configuration"
+        Parameters:
+          - Environment
+          - IAMStackName
+          - GlueJobStackName
+      - Label:
+          default: "Workflow Configuration"
+        Parameters:
+          - MaxConcurrentRuns
+      - Label:
+          default: "S3 Configuration"
+        Parameters:
+          - SourceBucketName
+          - TargetBucketName
+          - CrossAccountRoleArn
+
+# =============================================================================
+# PARAMETERS
+# =============================================================================
+Parameters:
+  Environment:
+    Type: String
+    Description: Environment name
+    Default: dev
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+
+  IAMStackName:
+    Type: String
+    Description: Name of the IAM stack to import role ARNs
+    Default: guidewire-iam-stack
+
+  GlueJobStackName:
+    Type: String
+    Description: Name of the Glue Job stack
+    Default: guidewire-glue-job-stack
+
+  MaxConcurrentRuns:
+    Type: Number
+    Description: Maximum concurrent workflow runs
+    Default: 5
+    MinValue: 1
+    MaxValue: 50
+
+  SourceBucketName:
+    Type: String
+    Description: Guidewire CDA source S3 bucket name
+
+  TargetBucketName:
+    Type: String
+    Description: Target S3 bucket name for copied files
+
+  CrossAccountRoleArn:
+    Type: String
+    Description: ARN of the cross-account IAM role in Guidewire's account
+
+# =============================================================================
+# RESOURCES
+# =============================================================================
+Resources:
+
+  # ===========================================================================
+  # GLUE WORKFLOW
+  # Orchestrates the Glue job execution
+  # ===========================================================================
+  GuidewireS3CopyWorkflow:
+    Type: AWS::Glue::Workflow
+    Properties:
+      Name: !Sub 'guidewire-cda-copy-workflow-${Environment}'
+      Description: |
+        Workflow to copy files from Guidewire CDA S3 bucket to our S3 bucket.
+        Triggered by EventBridge via Lambda when Guidewire publishes events.
+      
+      # Maximum concurrent workflow runs
+      MaxConcurrentRuns: !Ref MaxConcurrentRuns
+      
+      # Default run properties (passed to all jobs in the workflow)
+      DefaultRunProperties:
+        SOURCE_BUCKET: !Ref SourceBucketName
+        TARGET_BUCKET: !Ref TargetBucketName
+        CROSS_ACCOUNT_ROLE_ARN: !Ref CrossAccountRoleArn
+        ENVIRONMENT: !Ref Environment
+      
+      Tags:
+        Environment: !Ref Environment
+        Project: GuidewireCDA
+        ManagedBy: CloudFormation
+
+  # ===========================================================================
+  # GLUE TRIGGER - START (On-Demand)
+  # Starts the workflow when activated by Lambda
+  # ===========================================================================
+  WorkflowStartTrigger:
+    Type: AWS::Glue::Trigger
+    Properties:
+      Name: !Sub 'guidewire-workflow-start-${Environment}'
+      Description: On-demand trigger activated by Lambda to start the workflow
+      Type: ON_DEMAND
+      WorkflowName: !Ref GuidewireS3CopyWorkflow
+      
+      # Actions to take when trigger fires
+      Actions:
+        - JobName:
+            Fn::ImportValue: !Sub '${GlueJobStackName}-GlueJobName'
+          Arguments:
+            '--SOURCE_BUCKET': !Ref SourceBucketName
+            '--TARGET_BUCKET': !Ref TargetBucketName
+            '--CROSS_ACCOUNT_ROLE_ARN': !Ref CrossAccountRoleArn
+          # Timeout in minutes
+          Timeout: 60
+      
+      Tags:
+        Environment: !Ref Environment
+        Project: GuidewireCDA
+
+  # ===========================================================================
+  # GLUE TRIGGER - ON SUCCESS
+  # Optional: Trigger additional actions after successful completion
+  # ===========================================================================
+  WorkflowSuccessTrigger:
+    Type: AWS::Glue::Trigger
+    Properties:
+      Name: !Sub 'guidewire-workflow-on-success-${Environment}'
+      Description: Trigger that fires when the main job succeeds
+      Type: CONDITIONAL
+      WorkflowName: !Ref GuidewireS3CopyWorkflow
+      StartOnCreation: true
+      
+      # Predicate: When the main job succeeds
+      Predicate:
+        Conditions:
+          - JobName:
+              Fn::ImportValue: !Sub '${GlueJobStackName}-GlueJobName'
+            State: SUCCEEDED
+            LogicalOperator: EQUALS
+      
+      # Actions: Currently just a placeholder - you can add notification job here
+      Actions: []
+      
+      Tags:
+        Environment: !Ref Environment
+        Project: GuidewireCDA
+
+  # ===========================================================================
+  # GLUE TRIGGER - ON FAILURE
+  # Optional: Trigger actions when job fails (e.g., notification job)
+  # ===========================================================================
+  WorkflowFailureTrigger:
+    Type: AWS::Glue::Trigger
+    Properties:
+      Name: !Sub 'guidewire-workflow-on-failure-${Environment}'
+      Description: Trigger that fires when the main job fails
+      Type: CONDITIONAL
+      WorkflowName: !Ref GuidewireS3CopyWorkflow
+      StartOnCreation: true
+      
+      # Predicate: When the main job fails
+      Predicate:
+        Conditions:
+          - JobName:
+              Fn::ImportValue: !Sub '${GlueJobStackName}-GlueJobName'
+            State: FAILED
+            LogicalOperator: EQUALS
+      
+      # Actions: Currently empty - you can add a failure notification job
+      Actions: []
+      
+      Tags:
+        Environment: !Ref Environment
+        Project: GuidewireCDA
+
+  # ===========================================================================
+  # LAMBDA FUNCTION
+  # Starts the Glue Workflow when triggered by EventBridge
+  # ===========================================================================
+  StartWorkflowLambdaFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'guidewire-start-workflow-${Environment}'
+      Description: Lambda function that starts the Glue Workflow when EventBridge delivers an event
+      
+      # Runtime configuration
+      Runtime: python3.11
+      Handler: index.handler
+      Timeout: 30
+      MemorySize: 128
+      
+      # Use the IAM role from the IAM stack
+      Role:
+        Fn::ImportValue: !Sub '${IAMStackName}-LambdaExecutionRoleArn'
+      
+      # Environment variables
+      Environment:
+        Variables:
+          WORKFLOW_NAME: !Ref GuidewireS3CopyWorkflow
+          GLUE_JOB_NAME:
+            Fn::ImportValue: !Sub '${GlueJobStackName}-GlueJobName'
+          ENVIRONMENT: !Ref Environment
+          SOURCE_BUCKET: !Ref SourceBucketName
+          TARGET_BUCKET: !Ref TargetBucketName
+          CROSS_ACCOUNT_ROLE_ARN: !Ref CrossAccountRoleArn
+      
+      # Inline code (for simplicity - can be moved to S3 for larger code)
+      Code:
+        ZipFile: |
+          """
+          Lambda function to start Glue Workflow from EventBridge.
+          
+          This function:
+          1. Receives an event from EventBridge
+          2. Extracts the event payload
+          3. Starts the Glue Workflow or directly starts the Glue Job
+          4. Returns the run ID
+          """
+          
+          import json
+          import os
+          import boto3
+          from datetime import datetime
+          
+          # Initialize clients
+          glue_client = boto3.client('glue')
+          
+          # Get configuration from environment
+          WORKFLOW_NAME = os.environ.get('WORKFLOW_NAME')
+          GLUE_JOB_NAME = os.environ.get('GLUE_JOB_NAME')
+          ENVIRONMENT = os.environ.get('ENVIRONMENT', 'dev')
+          SOURCE_BUCKET = os.environ.get('SOURCE_BUCKET')
+          TARGET_BUCKET = os.environ.get('TARGET_BUCKET')
+          CROSS_ACCOUNT_ROLE_ARN = os.environ.get('CROSS_ACCOUNT_ROLE_ARN')
+          
+          
+          def handler(event, context):
+              """
+              Main Lambda handler.
+              
+              Args:
+                  event: EventBridge event containing Guidewire CDA data
+                  context: Lambda context
+                  
+              Returns:
+                  dict: Response with workflow/job run ID
+              """
+              print(f"Received event: {json.dumps(event)}")
+              
+              try:
+                  # Extract event details
+                  event_id = event.get('eventId', f"lambda-{datetime.now().strftime('%Y%m%d%H%M%S')}")
+                  payload = event.get('payload', event.get('detail', event))
+                  
+                  # Convert payload to JSON string for Glue job
+                  event_payload_str = json.dumps(payload)
+                  
+                  # Log event details
+                  table_name = payload.get('tableName', 'unknown')
+                  file_count = len(payload.get('files', []))
+                  print(f"Processing event: table={table_name}, files={file_count}")
+                  
+                  # Option 1: Start Glue Workflow
+                  # This is the preferred method as it provides workflow tracking
+                  try:
+                      workflow_response = glue_client.start_workflow_run(
+                          Name=WORKFLOW_NAME
+                      )
+                      
+                      workflow_run_id = workflow_response['RunId']
+                      print(f"Started workflow run: {workflow_run_id}")
+                      
+                      # Now start the job with the event payload
+                      # Note: Workflow triggers don't support dynamic arguments,
+                      # so we start the job directly within the workflow
+                      job_response = glue_client.start_job_run(
+                          JobName=GLUE_JOB_NAME,
+                          Arguments={
+                              '--EVENT_PAYLOAD': event_payload_str,
+                              '--CORRELATION_ID': event_id,
+                              '--SOURCE_BUCKET': SOURCE_BUCKET,
+                              '--TARGET_BUCKET': TARGET_BUCKET,
+                              '--CROSS_ACCOUNT_ROLE_ARN': CROSS_ACCOUNT_ROLE_ARN,
+                          }
+                      )
+                      
+                      job_run_id = job_response['JobRunId']
+                      print(f"Started job run: {job_run_id}")
+                      
+                      return {
+                          'statusCode': 200,
+                          'body': json.dumps({
+                              'message': 'Workflow and job started successfully',
+                              'workflowName': WORKFLOW_NAME,
+                              'workflowRunId': workflow_run_id,
+                              'jobName': GLUE_JOB_NAME,
+                              'jobRunId': job_run_id,
+                              'eventId': event_id,
+                              'tableName': table_name,
+                              'fileCount': file_count,
+                          })
+                      }
+                      
+                  except glue_client.exceptions.ConcurrentRunsExceededException:
+                      print("Concurrent runs exceeded, starting job directly")
+                      # Fall back to starting job directly
+                      return start_job_directly(event_id, event_payload_str, table_name, file_count)
+                      
+              except Exception as e:
+                  print(f"Error starting workflow: {str(e)}")
+                  raise
+          
+          
+          def start_job_directly(event_id, event_payload_str, table_name, file_count):
+              """
+              Start the Glue job directly without workflow.
+              Fallback when workflow has concurrent run limits.
+              """
+              job_response = glue_client.start_job_run(
+                  JobName=GLUE_JOB_NAME,
+                  Arguments={
+                      '--EVENT_PAYLOAD': event_payload_str,
+                      '--CORRELATION_ID': event_id,
+                      '--SOURCE_BUCKET': SOURCE_BUCKET,
+                      '--TARGET_BUCKET': TARGET_BUCKET,
+                      '--CROSS_ACCOUNT_ROLE_ARN': CROSS_ACCOUNT_ROLE_ARN,
+                  }
+              )
+              
+              job_run_id = job_response['JobRunId']
+              print(f"Started job run directly: {job_run_id}")
+              
+              return {
+                  'statusCode': 200,
+                  'body': json.dumps({
+                      'message': 'Job started directly (workflow at capacity)',
+                      'jobName': GLUE_JOB_NAME,
+                      'jobRunId': job_run_id,
+                      'eventId': event_id,
+                      'tableName': table_name,
+                      'fileCount': file_count,
+                  })
+              }
+      
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: GuidewireCDA
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  # ===========================================================================
+  # LAMBDA LOG GROUP
+  # Stores Lambda function logs
+  # ===========================================================================
+  LambdaLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/guidewire-start-workflow-${Environment}'
+      RetentionInDays: 14
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: GuidewireCDA
+
+  # ===========================================================================
+  # CLOUDWATCH ALARMS
+  # Monitor workflow and Lambda health
+  # ===========================================================================
+  LambdaErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'guidewire-lambda-errors-${Environment}'
+      AlarmDescription: Alarm when Lambda function has errors
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref StartWorkflowLambdaFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  LambdaThrottleAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'guidewire-lambda-throttles-${Environment}'
+      AlarmDescription: Alarm when Lambda function is throttled
+      Namespace: AWS/Lambda
+      MetricName: Throttles
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref StartWorkflowLambdaFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+# =============================================================================
+# OUTPUTS
+# =============================================================================
+Outputs:
+  WorkflowName:
+    Description: Name of the Glue Workflow
+    Value: !Ref GuidewireS3CopyWorkflow
+    Export:
+      Name: !Sub '${AWS::StackName}-WorkflowName'
+
+  WorkflowArn:
+    Description: ARN of the Glue Workflow
+    Value: !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:workflow/${GuidewireS3CopyWorkflow}'
+    Export:
+      Name: !Sub '${AWS::StackName}-WorkflowArn'
+
+  LambdaFunctionArn:
+    Description: ARN of the Lambda function that starts the workflow
+    Value: !GetAtt StartWorkflowLambdaFunction.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-LambdaFunctionArn'
+
+  LambdaFunctionName:
+    Description: Name of the Lambda function
+    Value: !Ref StartWorkflowLambdaFunction
+    Export:
+      Name: !Sub '${AWS::StackName}-LambdaFunctionName'
+
+  StartTriggerName:
+    Description: Name of the on-demand start trigger
+    Value: !Ref WorkflowStartTrigger
+    Export:
+      Name: !Sub '${AWS::StackName}-StartTriggerName'
+
+  ConsoleUrl:
+    Description: URL to view the workflow in the AWS Console
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/glue/home?region=${AWS::Region}#/v2/etl-configuration/workflows/view/${GuidewireS3CopyWorkflow}'

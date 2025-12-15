@@ -1,0 +1,456 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: |
+  AWS Glue Job for Guidewire CDA S3 Copy Pipeline
+  
+  This template creates:
+  - Glue Python Shell Job for copying files
+  - CloudWatch Log Group for job logs
+  - CloudWatch Alarms for monitoring
+  
+  Prerequisites: Deploy 01-iam-roles-policies.yaml first
+
+# =============================================================================
+# METADATA
+# =============================================================================
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: "Environment Configuration"
+        Parameters:
+          - Environment
+          - IAMStackName
+      - Label:
+          default: "S3 Configuration"
+        Parameters:
+          - SourceBucketName
+          - TargetBucketName
+          - GlueScriptsBucketName
+          - TargetPrefix
+      - Label:
+          default: "Cross-Account Configuration"
+        Parameters:
+          - CrossAccountRoleArn
+      - Label:
+          default: "Job Configuration"
+        Parameters:
+          - MaxRetries
+          - JobTimeout
+          - MaxConcurrentRuns
+          - ContinueOnError
+      - Label:
+          default: "Alerting Configuration"
+        Parameters:
+          - AlertEmailAddress
+
+# =============================================================================
+# PARAMETERS
+# =============================================================================
+Parameters:
+  Environment:
+    Type: String
+    Description: Environment name
+    Default: dev
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+
+  IAMStackName:
+    Type: String
+    Description: Name of the IAM stack (01-iam-roles-policies) to import role ARNs
+    Default: guidewire-iam-stack
+
+  SourceBucketName:
+    Type: String
+    Description: Guidewire CDA source S3 bucket name
+
+  TargetBucketName:
+    Type: String
+    Description: Target S3 bucket name for copied files
+
+  GlueScriptsBucketName:
+    Type: String
+    Description: S3 bucket containing Glue job scripts
+
+  TargetPrefix:
+    Type: String
+    Description: Prefix for files in target bucket
+    Default: guidewire/
+
+  CrossAccountRoleArn:
+    Type: String
+    Description: ARN of the cross-account IAM role in Guidewire's account
+
+  MaxRetries:
+    Type: Number
+    Description: Maximum number of retry attempts for file copy operations
+    Default: 3
+    MinValue: 1
+    MaxValue: 10
+
+  JobTimeout:
+    Type: Number
+    Description: Job timeout in minutes
+    Default: 60
+    MinValue: 1
+    MaxValue: 2880
+
+  MaxConcurrentRuns:
+    Type: Number
+    Description: Maximum concurrent job runs
+    Default: 5
+    MinValue: 1
+    MaxValue: 50
+
+  ContinueOnError:
+    Type: String
+    Description: Continue processing remaining files if one fails
+    Default: 'true'
+    AllowedValues:
+      - 'true'
+      - 'false'
+
+  AlertEmailAddress:
+    Type: String
+    Description: Email address for job failure alerts (optional)
+    Default: ''
+
+# =============================================================================
+# CONDITIONS
+# =============================================================================
+Conditions:
+  CreateAlertTopic: !Not [!Equals [!Ref AlertEmailAddress, '']]
+
+# =============================================================================
+# RESOURCES
+# =============================================================================
+Resources:
+
+  # ===========================================================================
+  # CLOUDWATCH LOG GROUP
+  # Stores logs from the Glue job
+  # ===========================================================================
+  GlueJobLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws-glue/jobs/guidewire-s3-copy-job-${Environment}'
+      RetentionInDays: 30
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: GuidewireCDA
+
+  # ===========================================================================
+  # GLUE JOB
+  # The main Python Shell job that copies files
+  # ===========================================================================
+  GuidewireS3CopyGlueJob:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: !Sub 'guidewire-s3-copy-job-${Environment}'
+      Description: |
+        Copies Parquet files from Guidewire CDA S3 bucket to target S3 bucket.
+        Triggered by EventBridge events from Guidewire CDA.
+      
+      # Use the IAM role created in the IAM stack
+      Role: 
+        Fn::ImportValue: !Sub '${IAMStackName}-GlueJobExecutionRoleArn'
+      
+      # Job command configuration
+      Command:
+        Name: pythonshell
+        PythonVersion: '3.9'
+        ScriptLocation: !Sub 's3://${GlueScriptsBucketName}/scripts/guidewire-s3-copy/main.py'
+      
+      # Default arguments passed to every job run
+      DefaultArguments:
+        # Python dependencies
+        '--extra-py-files': !Sub 's3://${GlueScriptsBucketName}/scripts/guidewire-s3-copy/guidewire_s3_copy_package.zip'
+        
+        # S3 Configuration
+        '--SOURCE_BUCKET': !Ref SourceBucketName
+        '--TARGET_BUCKET': !Ref TargetBucketName
+        '--TARGET_PREFIX': !Ref TargetPrefix
+        
+        # Cross-Account Configuration
+        '--CROSS_ACCOUNT_ROLE_ARN': !Ref CrossAccountRoleArn
+        
+        # Processing Configuration
+        '--MAX_RETRIES': !Ref MaxRetries
+        '--CONTINUE_ON_ERROR': !Ref ContinueOnError
+        
+        # Logging Configuration
+        '--LOG_LEVEL': INFO
+        '--enable-continuous-cloudwatch-log': 'true'
+        '--enable-metrics': 'true'
+        
+        # Job bookmarks (disabled - we process each event independently)
+        '--job-bookmark-option': job-bookmark-disable
+        
+        # Library paths
+        '--TempDir': !Sub 's3://${GlueScriptsBucketName}/temporary/'
+        
+      # Job execution settings
+      ExecutionProperty:
+        MaxConcurrentRuns: !Ref MaxConcurrentRuns
+      
+      # Glue version (3.0 for latest features)
+      GlueVersion: '3.0'
+      
+      # Python Shell job uses MaxCapacity (0.0625 or 1)
+      MaxCapacity: 0.0625
+      
+      # Timeout in minutes
+      Timeout: !Ref JobTimeout
+      
+      # Retry settings (Glue-level retry, not our application retry)
+      MaxRetries: 1
+      
+      # Tags for resource management
+      Tags:
+        Environment: !Ref Environment
+        Project: GuidewireCDA
+        ManagedBy: CloudFormation
+
+  # ===========================================================================
+  # SNS TOPIC FOR ALERTS (Optional)
+  # Sends notifications on job failures
+  # ===========================================================================
+  JobAlertTopic:
+    Type: AWS::SNS::Topic
+    Condition: CreateAlertTopic
+    Properties:
+      TopicName: !Sub 'guidewire-s3-copy-alerts-${Environment}'
+      DisplayName: Guidewire S3 Copy Job Alerts
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: GuidewireCDA
+
+  JobAlertSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: CreateAlertTopic
+    Properties:
+      TopicArn: !Ref JobAlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmailAddress
+
+  # ===========================================================================
+  # CLOUDWATCH ALARMS
+  # Monitor job health and performance
+  # ===========================================================================
+  
+  # Alarm: Job Failures
+  JobFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: CreateAlertTopic
+    Properties:
+      AlarmName: !Sub 'guidewire-s3-copy-job-failures-${Environment}'
+      AlarmDescription: Alarm when Glue job fails
+      Namespace: Guidewire/S3Copy
+      MetricName: FilesFailed
+      Dimensions:
+        - Name: Environment
+          Value: !Ref Environment
+        - Name: JobName
+          Value: !Sub 'guidewire-s3-copy-job-${Environment}'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 10
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions:
+        - !Ref JobAlertTopic
+      TreatMissingData: notBreaching
+
+  # Alarm: Low Success Rate
+  LowSuccessRateAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: CreateAlertTopic
+    Properties:
+      AlarmName: !Sub 'guidewire-s3-copy-low-success-rate-${Environment}'
+      AlarmDescription: Alarm when success rate drops below 95%
+      Namespace: Guidewire/S3Copy
+      MetricName: SuccessRate
+      Dimensions:
+        - Name: Environment
+          Value: !Ref Environment
+        - Name: JobName
+          Value: !Sub 'guidewire-s3-copy-job-${Environment}'
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 95
+      ComparisonOperator: LessThanThreshold
+      AlarmActions:
+        - !Ref JobAlertTopic
+      TreatMissingData: notBreaching
+
+  # Alarm: Long Processing Time
+  LongProcessingTimeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: CreateAlertTopic
+    Properties:
+      AlarmName: !Sub 'guidewire-s3-copy-long-duration-${Environment}'
+      AlarmDescription: Alarm when job takes longer than 30 minutes
+      Namespace: Guidewire/S3Copy
+      MetricName: ProcessingDuration
+      Dimensions:
+        - Name: Environment
+          Value: !Ref Environment
+        - Name: JobName
+          Value: !Sub 'guidewire-s3-copy-job-${Environment}'
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1800000  # 30 minutes in milliseconds
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions:
+        - !Ref JobAlertTopic
+      TreatMissingData: notBreaching
+
+  # ===========================================================================
+  # CLOUDWATCH DASHBOARD
+  # Visual monitoring of job performance
+  # ===========================================================================
+  GlueJobDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub 'Guidewire-S3-Copy-${Environment}'
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "metric",
+              "x": 0,
+              "y": 0,
+              "width": 8,
+              "height": 6,
+              "properties": {
+                "title": "Files Processed vs Failed",
+                "metrics": [
+                  ["Guidewire/S3Copy", "FilesProcessed", "Environment", "${Environment}", "JobName", "guidewire-s3-copy-job-${Environment}", {"color": "#2ca02c"}],
+                  [".", "FilesFailed", ".", ".", ".", ".", {"color": "#d62728"}]
+                ],
+                "period": 300,
+                "stat": "Sum",
+                "region": "${AWS::Region}"
+              }
+            },
+            {
+              "type": "metric",
+              "x": 8,
+              "y": 0,
+              "width": 8,
+              "height": 6,
+              "properties": {
+                "title": "Success Rate (%)",
+                "metrics": [
+                  ["Guidewire/S3Copy", "SuccessRate", "Environment", "${Environment}", "JobName", "guidewire-s3-copy-job-${Environment}"]
+                ],
+                "period": 300,
+                "stat": "Average",
+                "region": "${AWS::Region}",
+                "yAxis": {"left": {"min": 0, "max": 100}}
+              }
+            },
+            {
+              "type": "metric",
+              "x": 16,
+              "y": 0,
+              "width": 8,
+              "height": 6,
+              "properties": {
+                "title": "Total Rows Processed",
+                "metrics": [
+                  ["Guidewire/S3Copy", "TotalRowsProcessed", "Environment", "${Environment}", "JobName", "guidewire-s3-copy-job-${Environment}"]
+                ],
+                "period": 300,
+                "stat": "Sum",
+                "region": "${AWS::Region}"
+              }
+            },
+            {
+              "type": "metric",
+              "x": 0,
+              "y": 6,
+              "width": 12,
+              "height": 6,
+              "properties": {
+                "title": "Processing Duration (ms)",
+                "metrics": [
+                  ["Guidewire/S3Copy", "ProcessingDuration", "Environment", "${Environment}", "JobName", "guidewire-s3-copy-job-${Environment}"]
+                ],
+                "period": 300,
+                "stat": "Average",
+                "region": "${AWS::Region}"
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12,
+              "y": 6,
+              "width": 12,
+              "height": 6,
+              "properties": {
+                "title": "Bytes Copied",
+                "metrics": [
+                  ["Guidewire/S3Copy", "BytesCopied", "Environment", "${Environment}", "JobName", "guidewire-s3-copy-job-${Environment}"]
+                ],
+                "period": 300,
+                "stat": "Sum",
+                "region": "${AWS::Region}"
+              }
+            },
+            {
+              "type": "log",
+              "x": 0,
+              "y": 12,
+              "width": 24,
+              "height": 6,
+              "properties": {
+                "title": "Recent Job Logs",
+                "query": "SOURCE '/aws-glue/jobs/guidewire-s3-copy-job-${Environment}' | fields @timestamp, @message | sort @timestamp desc | limit 100",
+                "region": "${AWS::Region}"
+              }
+            }
+          ]
+        }
+
+# =============================================================================
+# OUTPUTS
+# =============================================================================
+Outputs:
+  GlueJobName:
+    Description: Name of the Glue Job
+    Value: !Ref GuidewireS3CopyGlueJob
+    Export:
+      Name: !Sub '${AWS::StackName}-GlueJobName'
+
+  GlueJobArn:
+    Description: ARN of the Glue Job
+    Value: !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:job/${GuidewireS3CopyGlueJob}'
+    Export:
+      Name: !Sub '${AWS::StackName}-GlueJobArn'
+
+  LogGroupName:
+    Description: CloudWatch Log Group for the Glue Job
+    Value: !Ref GlueJobLogGroup
+    Export:
+      Name: !Sub '${AWS::StackName}-LogGroupName'
+
+  AlertTopicArn:
+    Description: SNS Topic ARN for job alerts
+    Condition: CreateAlertTopic
+    Value: !Ref JobAlertTopic
+    Export:
+      Name: !Sub '${AWS::StackName}-AlertTopicArn'
+
+  DashboardName:
+    Description: CloudWatch Dashboard name
+    Value: !Ref GlueJobDashboard
+    Export:
+      Name: !Sub '${AWS::StackName}-DashboardName'

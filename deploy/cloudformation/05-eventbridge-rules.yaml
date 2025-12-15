@@ -1,0 +1,418 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: |
+  EventBridge Rules for Guidewire CDA S3 Copy Pipeline
+  
+  This template creates:
+  - EventBridge Rule to capture Guidewire CDA events
+  - EventBridge Rule targets (Step Functions OR Lambda for Glue Workflow)
+  - Dead Letter Queue for failed event delivery
+  
+  Prerequisites: Deploy 01-iam-roles-policies.yaml first
+  Note: Deploy AFTER 03-step-functions.yaml OR 04-glue-workflow.yaml
+
+# =============================================================================
+# METADATA
+# =============================================================================
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: "Environment Configuration"
+        Parameters:
+          - Environment
+          - IAMStackName
+      - Label:
+          default: "Event Source Configuration"
+        Parameters:
+          - GuidewireEventSource
+          - GuidewireDetailType
+      - Label:
+          default: "Target Configuration"
+        Parameters:
+          - OrchestrationMethod
+          - StepFunctionsStackName
+          - GlueWorkflowStackName
+      - Label:
+          default: "Table Filtering (Optional)"
+        Parameters:
+          - FilteredTableNames
+
+# =============================================================================
+# PARAMETERS
+# =============================================================================
+Parameters:
+  Environment:
+    Type: String
+    Description: Environment name
+    Default: dev
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+
+  IAMStackName:
+    Type: String
+    Description: Name of the IAM stack to import role ARNs
+    Default: guidewire-iam-stack
+
+  GuidewireEventSource:
+    Type: String
+    Description: Event source for Guidewire CDA events
+    Default: guidewire.cda
+
+  GuidewireDetailType:
+    Type: String
+    Description: Detail type for Guidewire CDA file processing events
+    Default: streamingfileprocessed
+
+  OrchestrationMethod:
+    Type: String
+    Description: Which orchestration method to use
+    Default: both
+    AllowedValues:
+      - step-functions
+      - glue-workflow
+      - both
+
+  StepFunctionsStackName:
+    Type: String
+    Description: Name of the Step Functions stack (if using Step Functions)
+    Default: guidewire-stepfunctions-stack
+
+  GlueWorkflowStackName:
+    Type: String
+    Description: Name of the Glue Workflow stack (if using Glue Workflow)
+    Default: guidewire-glue-workflow-stack
+
+  FilteredTableNames:
+    Type: CommaDelimitedList
+    Description: |
+      Optional: Comma-separated list of table names to process.
+      Leave empty to process all tables.
+      Example: cc_claim,pc_policy,bc_invoice
+    Default: ''
+
+# =============================================================================
+# CONDITIONS
+# =============================================================================
+Conditions:
+  UseStepFunctions: !Or
+    - !Equals [!Ref OrchestrationMethod, 'step-functions']
+    - !Equals [!Ref OrchestrationMethod, 'both']
+  
+  UseGlueWorkflow: !Or
+    - !Equals [!Ref OrchestrationMethod, 'glue-workflow']
+    - !Equals [!Ref OrchestrationMethod, 'both']
+  
+  HasTableFilter: !Not
+    - !Equals
+      - !Join ['', !Ref FilteredTableNames]
+      - ''
+
+# =============================================================================
+# RESOURCES
+# =============================================================================
+Resources:
+
+  # ===========================================================================
+  # DEAD LETTER QUEUE
+  # Stores events that failed to be delivered to targets
+  # ===========================================================================
+  EventDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'guidewire-cda-events-dlq-${Environment}'
+      MessageRetentionPeriod: 1209600  # 14 days
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: GuidewireCDA
+
+  # Policy to allow EventBridge to send messages to the DLQ
+  EventDeadLetterQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref EventDeadLetterQueue
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowEventBridgeSendMessage
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt EventDeadLetterQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !Sub 'arn:aws:events:${AWS::Region}:${AWS::AccountId}:rule/guidewire-*'
+
+  # ===========================================================================
+  # EVENTBRIDGE RULE - STEP FUNCTIONS TARGET
+  # Routes Guidewire CDA events to Step Functions state machine
+  # ===========================================================================
+  GuidewireEventRuleStepFunctions:
+    Type: AWS::Events::Rule
+    Condition: UseStepFunctions
+    Properties:
+      Name: !Sub 'guidewire-cda-to-stepfunctions-${Environment}'
+      Description: |
+        Captures Guidewire CDA streamingfileprocessed events and 
+        triggers the Step Functions workflow for file processing.
+      
+      # Enable or disable the rule
+      State: ENABLED
+      
+      # Event pattern to match Guidewire CDA events
+      EventPattern:
+        source:
+          - !Ref GuidewireEventSource
+        detail-type:
+          - !Ref GuidewireDetailType
+        # Optional: Filter by table name
+        !If
+          - HasTableFilter
+          - detail:
+              tableName: !Ref FilteredTableNames
+          - !Ref AWS::NoValue
+      
+      # Target: Step Functions State Machine
+      Targets:
+        - Id: StepFunctionsTarget
+          Arn:
+            Fn::ImportValue: !Sub '${StepFunctionsStackName}-StateMachineArn'
+          RoleArn:
+            Fn::ImportValue: !Sub '${IAMStackName}-EventBridgeInvocationRoleArn'
+          
+          # Pass the entire event to Step Functions
+          InputTransformer:
+            InputPathsMap:
+              detail: $.detail
+              source: $.source
+              detailType: $.detail-type
+              eventId: $.id
+              time: $.time
+            InputTemplate: |
+              {
+                "eventId": "<eventId>",
+                "source": "<source>",
+                "detailType": "<detailType>",
+                "time": "<time>",
+                "payload": <detail>
+              }
+          
+          # Retry configuration
+          RetryPolicy:
+            MaximumRetryAttempts: 3
+            MaximumEventAgeInSeconds: 3600
+          
+          # Dead letter queue for failed deliveries
+          DeadLetterConfig:
+            Arn: !GetAtt EventDeadLetterQueue.Arn
+
+  # ===========================================================================
+  # EVENTBRIDGE RULE - GLUE WORKFLOW TARGET (via Lambda)
+  # Routes Guidewire CDA events to Lambda that starts Glue Workflow
+  # ===========================================================================
+  GuidewireEventRuleGlueWorkflow:
+    Type: AWS::Events::Rule
+    Condition: UseGlueWorkflow
+    Properties:
+      Name: !Sub 'guidewire-cda-to-glue-workflow-${Environment}'
+      Description: |
+        Captures Guidewire CDA streamingfileprocessed events and 
+        triggers Lambda to start the Glue Workflow for file processing.
+      
+      # Enable or disable the rule
+      State: ENABLED
+      
+      # Event pattern to match Guidewire CDA events
+      EventPattern:
+        source:
+          - !Ref GuidewireEventSource
+        detail-type:
+          - !Ref GuidewireDetailType
+        # Optional: Filter by table name
+        !If
+          - HasTableFilter
+          - detail:
+              tableName: !Ref FilteredTableNames
+          - !Ref AWS::NoValue
+      
+      # Target: Lambda Function
+      Targets:
+        - Id: LambdaTarget
+          Arn:
+            Fn::ImportValue: !Sub '${GlueWorkflowStackName}-LambdaFunctionArn'
+          
+          # Pass the entire event to Lambda
+          InputTransformer:
+            InputPathsMap:
+              detail: $.detail
+              source: $.source
+              detailType: $.detail-type
+              eventId: $.id
+              time: $.time
+            InputTemplate: |
+              {
+                "eventId": "<eventId>",
+                "source": "<source>",
+                "detailType": "<detailType>",
+                "time": "<time>",
+                "payload": <detail>
+              }
+          
+          # Retry configuration
+          RetryPolicy:
+            MaximumRetryAttempts: 3
+            MaximumEventAgeInSeconds: 3600
+          
+          # Dead letter queue for failed deliveries
+          DeadLetterConfig:
+            Arn: !GetAtt EventDeadLetterQueue.Arn
+
+  # ===========================================================================
+  # LAMBDA PERMISSION
+  # Allows EventBridge to invoke the Lambda function
+  # ===========================================================================
+  LambdaInvokePermission:
+    Type: AWS::Lambda::Permission
+    Condition: UseGlueWorkflow
+    Properties:
+      FunctionName:
+        Fn::ImportValue: !Sub '${GlueWorkflowStackName}-LambdaFunctionArn'
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt GuidewireEventRuleGlueWorkflow.Arn
+
+  # ===========================================================================
+  # CLOUDWATCH LOG GROUP FOR EVENTBRIDGE
+  # Logs all matched events for debugging
+  # ===========================================================================
+  EventBridgeLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/events/guidewire-cda-${Environment}'
+      RetentionInDays: 14
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: GuidewireCDA
+
+  # Resource policy to allow EventBridge to write logs
+  EventBridgeLogGroupPolicy:
+    Type: AWS::Logs::ResourcePolicy
+    Properties:
+      PolicyName: !Sub 'guidewire-eventbridge-logs-${Environment}'
+      PolicyDocument: !Sub |
+        {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "AllowEventBridgeLogs",
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "events.amazonaws.com"
+              },
+              "Action": [
+                "logs:CreateLogStream",
+                "logs:PutLogEvents"
+              ],
+              "Resource": "${EventBridgeLogGroup.Arn}"
+            }
+          ]
+        }
+
+  # ===========================================================================
+  # EVENTBRIDGE RULE - LOGGING TARGET
+  # Logs all matched events for debugging and audit
+  # ===========================================================================
+  GuidewireEventRuleLogging:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub 'guidewire-cda-logging-${Environment}'
+      Description: Logs all Guidewire CDA events for debugging and audit
+      State: ENABLED
+      
+      EventPattern:
+        source:
+          - !Ref GuidewireEventSource
+        detail-type:
+          - !Ref GuidewireDetailType
+      
+      Targets:
+        - Id: CloudWatchLogsTarget
+          Arn: !GetAtt EventBridgeLogGroup.Arn
+
+  # ===========================================================================
+  # CLOUDWATCH ALARMS FOR EVENT PROCESSING
+  # Monitor event delivery health
+  # ===========================================================================
+  DLQMessagesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'guidewire-events-dlq-messages-${Environment}'
+      AlarmDescription: Alarm when events are being sent to the dead letter queue
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt EventDeadLetterQueue.QueueName
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+# =============================================================================
+# OUTPUTS
+# =============================================================================
+Outputs:
+  StepFunctionsRuleArn:
+    Description: ARN of the EventBridge rule for Step Functions
+    Condition: UseStepFunctions
+    Value: !GetAtt GuidewireEventRuleStepFunctions.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-StepFunctionsRuleArn'
+
+  StepFunctionsRuleName:
+    Description: Name of the EventBridge rule for Step Functions
+    Condition: UseStepFunctions
+    Value: !Ref GuidewireEventRuleStepFunctions
+    Export:
+      Name: !Sub '${AWS::StackName}-StepFunctionsRuleName'
+
+  GlueWorkflowRuleArn:
+    Description: ARN of the EventBridge rule for Glue Workflow
+    Condition: UseGlueWorkflow
+    Value: !GetAtt GuidewireEventRuleGlueWorkflow.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-GlueWorkflowRuleArn'
+
+  GlueWorkflowRuleName:
+    Description: Name of the EventBridge rule for Glue Workflow
+    Condition: UseGlueWorkflow
+    Value: !Ref GuidewireEventRuleGlueWorkflow
+    Export:
+      Name: !Sub '${AWS::StackName}-GlueWorkflowRuleName'
+
+  DeadLetterQueueUrl:
+    Description: URL of the Dead Letter Queue
+    Value: !Ref EventDeadLetterQueue
+    Export:
+      Name: !Sub '${AWS::StackName}-DeadLetterQueueUrl'
+
+  DeadLetterQueueArn:
+    Description: ARN of the Dead Letter Queue
+    Value: !GetAtt EventDeadLetterQueue.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-DeadLetterQueueArn'
+
+  EventLogGroupArn:
+    Description: ARN of the CloudWatch Log Group for events
+    Value: !GetAtt EventBridgeLogGroup.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-EventLogGroupArn'

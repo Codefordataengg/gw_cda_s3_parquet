@@ -1,0 +1,14 @@
+[
+  {
+    "ParameterKey": "Environment",
+    "ParameterValue": "prod"
+  },
+  {
+    "ParameterKey": "ProjectName",
+    "ParameterValue": "{{PROJECT_NAME}}"
+  },
+  {
+    "ParameterKey": "AWSRegion",
+    "ParameterValue": "{{AWS_REGION}}"
+  }
+]

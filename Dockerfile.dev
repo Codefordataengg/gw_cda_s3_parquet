@@ -1,0 +1,69 @@
+# =============================================================================
+# DOCKERFILE.DEV - DEVELOPMENT ENVIRONMENT
+# =============================================================================
+#
+# Full development environment with all tools for local development
+#
+# Build:  docker build -f Dockerfile.dev -t guidewire-dev .
+# Run:    docker run -it -v $(pwd):/app guidewire-dev bash
+#
+# =============================================================================
+
+FROM python:3.11-slim-bookworm
+
+# Labels
+LABEL maintainer="Data Engineering Team"
+LABEL description="Guidewire CDA S3 Copy - Development Environment"
+LABEL version="1.0.0"
+
+# Environment variables
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+# Install system dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    # Build tools
+    build-essential \
+    gcc \
+    # AWS CLI dependencies
+    curl \
+    unzip \
+    groff \
+    less \
+    # Git
+    git \
+    # Utilities
+    vim \
+    jq \
+    make \
+    # Cleanup
+    && rm -rf /var/lib/apt/lists/*
+
+# Install AWS CLI v2
+RUN curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip" \
+    && unzip awscliv2.zip \
+    && ./aws/install \
+    && rm -rf awscliv2.zip aws/
+
+# Create working directory
+WORKDIR /app
+
+# Copy requirements first (for caching)
+COPY requirements.txt requirements-dev.txt ./
+
+# Install Python dependencies
+RUN pip install --upgrade pip wheel setuptools \
+    && pip install -r requirements.txt -r requirements-dev.txt
+
+# Copy project files
+COPY . .
+
+# Install pre-commit hooks
+RUN git config --global --add safe.directory /app \
+    && pre-commit install || true
+
+# Default command
+CMD ["bash"]

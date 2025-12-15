@@ -1,0 +1,42 @@
+# AWS Glue Python Shell Job Dependencies
+# Guidewire CDA S3 Cross-Account Copy Job
+# 
+# Note: boto3 and botocore are pre-installed in Glue Python Shell environment
+# but we specify versions for reproducibility in local development
+
+# AWS SDK
+boto3>=1.28.0
+botocore>=1.31.0
+
+# Configuration Management
+PyYAML>=6.0.1
+python-dotenv>=1.0.0
+
+# Data Validation
+pydantic>=2.5.0
+pydantic-settings>=2.1.0
+
+# Retry Logic
+tenacity>=8.2.3
+
+# Structured Logging
+python-json-logger>=2.0.7
+structlog>=23.2.0
+
+# Date/Time Handling
+python-dateutil>=2.8.2
+
+# Type Hints (for Python 3.9 compatibility)
+typing-extensions>=4.8.0
+
+# Testing (dev dependencies)
+pytest>=7.4.0
+pytest-cov>=4.1.0
+moto>=4.2.0
+freezegun>=1.2.2
+
+# Code Quality (dev dependencies)
+black>=23.11.0
+isort>=5.12.0
+flake8>=6.1.0
+mypy>=1.7.0

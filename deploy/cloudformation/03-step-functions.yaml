@@ -1,0 +1,405 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: |
+  AWS Step Functions State Machine for Guidewire CDA S3 Copy Pipeline
+  
+  This template creates:
+  - Step Functions State Machine for orchestrating the Glue job
+  - CloudWatch Log Group for execution logs
+  
+  Prerequisites: Deploy 01-iam-roles-policies.yaml and 02-glue-job.yaml first
+
+# =============================================================================
+# METADATA
+# =============================================================================
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: "Environment Configuration"
+        Parameters:
+          - Environment
+          - IAMStackName
+          - GlueJobStackName
+      - Label:
+          default: "State Machine Configuration"
+        Parameters:
+          - StateMachineType
+          - LogLevel
+      - Label:
+          default: "Alerting Configuration"
+        Parameters:
+          - AlertTopicArn
+
+# =============================================================================
+# PARAMETERS
+# =============================================================================
+Parameters:
+  Environment:
+    Type: String
+    Description: Environment name
+    Default: dev
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+
+  IAMStackName:
+    Type: String
+    Description: Name of the IAM stack to import role ARNs
+    Default: guidewire-iam-stack
+
+  GlueJobStackName:
+    Type: String
+    Description: Name of the Glue Job stack
+    Default: guidewire-glue-job-stack
+
+  StateMachineType:
+    Type: String
+    Description: Type of state machine (STANDARD or EXPRESS)
+    Default: STANDARD
+    AllowedValues:
+      - STANDARD
+      - EXPRESS
+
+  LogLevel:
+    Type: String
+    Description: Logging level for state machine executions
+    Default: ERROR
+    AllowedValues:
+      - ALL
+      - ERROR
+      - FATAL
+      - 'OFF'
+
+  AlertTopicArn:
+    Type: String
+    Description: SNS Topic ARN for failure alerts (optional)
+    Default: ''
+
+# =============================================================================
+# CONDITIONS
+# =============================================================================
+Conditions:
+  HasAlertTopic: !Not [!Equals [!Ref AlertTopicArn, '']]
+
+# =============================================================================
+# RESOURCES
+# =============================================================================
+Resources:
+
+  # ===========================================================================
+  # CLOUDWATCH LOG GROUP
+  # Stores Step Functions execution logs
+  # ===========================================================================
+  StateMachineLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/states/guidewire-s3-copy-workflow-${Environment}'
+      RetentionInDays: 30
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: GuidewireCDA
+
+  # ===========================================================================
+  # STEP FUNCTIONS STATE MACHINE
+  # Orchestrates the Glue job execution with error handling
+  # ===========================================================================
+  GuidewireS3CopyStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: !Sub 'guidewire-s3-copy-workflow-${Environment}'
+      StateMachineType: !Ref StateMachineType
+      
+      # Use the IAM role created in the IAM stack
+      RoleArn:
+        Fn::ImportValue: !Sub '${IAMStackName}-StepFunctionsExecutionRoleArn'
+      
+      # Logging configuration
+      LoggingConfiguration:
+        Level: !Ref LogLevel
+        IncludeExecutionData: true
+        Destinations:
+          - CloudWatchLogsLogGroup:
+              LogGroupArn: !GetAtt StateMachineLogGroup.Arn
+      
+      # Tracing configuration
+      TracingConfiguration:
+        Enabled: true
+      
+      # State machine definition (Amazon States Language)
+      DefinitionString: !Sub
+        - |
+          {
+            "Comment": "Guidewire CDA S3 Copy Workflow - Orchestrates file copy from Guidewire to our S3 bucket",
+            "StartAt": "ValidateInput",
+            "States": {
+              
+              "ValidateInput": {
+                "Type": "Choice",
+                "Comment": "Validate that the input contains required fields",
+                "Choices": [
+                  {
+                    "And": [
+                      {
+                        "Variable": "$.payload",
+                        "IsPresent": true
+                      },
+                      {
+                        "Variable": "$.payload.files",
+                        "IsPresent": true
+                      }
+                    ],
+                    "Next": "ExtractEventDetails"
+                  }
+                ],
+                "Default": "ValidationFailed"
+              },
+              
+              "ValidationFailed": {
+                "Type": "Fail",
+                "Error": "ValidationError",
+                "Cause": "Input event does not contain required fields (payload, payload.files)"
+              },
+              
+              "ExtractEventDetails": {
+                "Type": "Pass",
+                "Comment": "Extract and prepare event details for the Glue job",
+                "Parameters": {
+                  "eventId.$": "$.eventId",
+                  "tableName.$": "$.payload.tableName",
+                  "fileCount.$": "States.ArrayLength($.payload.files)",
+                  "eventPayload.$": "States.JsonToString($.payload)"
+                },
+                "ResultPath": "$.extracted",
+                "Next": "LogEventReceived"
+              },
+              
+              "LogEventReceived": {
+                "Type": "Pass",
+                "Comment": "Log that we received an event (for debugging)",
+                "Parameters": {
+                  "message": "Event received",
+                  "eventId.$": "$.eventId",
+                  "tableName.$": "$.extracted.tableName",
+                  "fileCount.$": "$.extracted.fileCount",
+                  "timestamp.$": "$$.State.EnteredTime"
+                },
+                "ResultPath": "$.log",
+                "Next": "StartGlueJob"
+              },
+              
+              "StartGlueJob": {
+                "Type": "Task",
+                "Comment": "Start the Glue job to copy files",
+                "Resource": "arn:aws:states:::glue:startJobRun.sync",
+                "Parameters": {
+                  "JobName": "${GlueJobName}",
+                  "Arguments": {
+                    "--EVENT_PAYLOAD.$": "$.extracted.eventPayload",
+                    "--CORRELATION_ID.$": "$.eventId"
+                  }
+                },
+                "ResultPath": "$.glueResult",
+                "TimeoutSeconds": 3900,
+                "Retry": [
+                  {
+                    "ErrorEquals": [
+                      "Glue.ConcurrentRunsExceededException"
+                    ],
+                    "IntervalSeconds": 60,
+                    "MaxAttempts": 5,
+                    "BackoffRate": 2
+                  },
+                  {
+                    "ErrorEquals": [
+                      "Glue.EntityNotFoundException"
+                    ],
+                    "IntervalSeconds": 10,
+                    "MaxAttempts": 2,
+                    "BackoffRate": 1
+                  }
+                ],
+                "Catch": [
+                  {
+                    "ErrorEquals": ["States.ALL"],
+                    "ResultPath": "$.error",
+                    "Next": "HandleGlueJobError"
+                  }
+                ],
+                "Next": "CheckJobStatus"
+              },
+              
+              "CheckJobStatus": {
+                "Type": "Choice",
+                "Comment": "Check if the Glue job succeeded or failed",
+                "Choices": [
+                  {
+                    "Variable": "$.glueResult.JobRunState",
+                    "StringEquals": "SUCCEEDED",
+                    "Next": "JobSucceeded"
+                  },
+                  {
+                    "Variable": "$.glueResult.JobRunState",
+                    "StringEquals": "FAILED",
+                    "Next": "HandleGlueJobError"
+                  },
+                  {
+                    "Variable": "$.glueResult.JobRunState",
+                    "StringEquals": "STOPPED",
+                    "Next": "JobStopped"
+                  },
+                  {
+                    "Variable": "$.glueResult.JobRunState",
+                    "StringEquals": "TIMEOUT",
+                    "Next": "JobTimeout"
+                  }
+                ],
+                "Default": "HandleGlueJobError"
+              },
+              
+              "JobSucceeded": {
+                "Type": "Pass",
+                "Comment": "Glue job completed successfully",
+                "Parameters": {
+                  "status": "SUCCESS",
+                  "message": "Guidewire S3 copy job completed successfully",
+                  "eventId.$": "$.eventId",
+                  "tableName.$": "$.extracted.tableName",
+                  "fileCount.$": "$.extracted.fileCount",
+                  "jobRunId.$": "$.glueResult.JobRunId",
+                  "executionTime.$": "$.glueResult.ExecutionTime"
+                },
+                "End": true
+              },
+              
+              "JobStopped": {
+                "Type": "Fail",
+                "Error": "JobStoppedError",
+                "Cause": "Glue job was manually stopped"
+              },
+              
+              "JobTimeout": {
+                "Type": "Fail",
+                "Error": "JobTimeoutError",
+                "Cause": "Glue job exceeded timeout limit"
+              },
+              
+              "HandleGlueJobError": {
+                "Type": "Pass",
+                "Comment": "Handle Glue job failure",
+                "Parameters": {
+                  "status": "FAILED",
+                  "message": "Guidewire S3 copy job failed",
+                  "eventId.$": "$.eventId",
+                  "tableName.$": "$.extracted.tableName",
+                  "error.$": "$.error"
+                },
+                "ResultPath": "$.failureDetails",
+                "Next": "${SendAlertState}"
+              },
+              
+              ${SendAlertDefinition}
+              
+              "FailExecution": {
+                "Type": "Fail",
+                "Error": "GlueJobError",
+                "Cause": "Glue job failed to process files"
+              }
+            }
+          }
+        - GlueJobName:
+            Fn::ImportValue: !Sub '${GlueJobStackName}-GlueJobName'
+          SendAlertState: !If
+            - HasAlertTopic
+            - SendFailureAlert
+            - FailExecution
+          SendAlertDefinition: !If
+            - HasAlertTopic
+            - !Sub |
+                "SendFailureAlert": {
+                  "Type": "Task",
+                  "Comment": "Send SNS notification for job failure",
+                  "Resource": "arn:aws:states:::sns:publish",
+                  "Parameters": {
+                    "TopicArn": "${AlertTopicArn}",
+                    "Subject": "Guidewire S3 Copy Job Failed",
+                    "Message.$": "States.Format('Glue job failed for table: {}. Event ID: {}. Error: {}', $.extracted.tableName, $.eventId, $.failureDetails.error)"
+                  },
+                  "ResultPath": "$.snsResult",
+                  "Next": "FailExecution"
+                },
+            - ''
+      
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: GuidewireCDA
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  # ===========================================================================
+  # CLOUDWATCH ALARMS
+  # Monitor state machine execution health
+  # ===========================================================================
+  ExecutionFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'guidewire-stepfunctions-failures-${Environment}'
+      AlarmDescription: Alarm when Step Functions execution fails
+      Namespace: AWS/States
+      MetricName: ExecutionsFailed
+      Dimensions:
+        - Name: StateMachineArn
+          Value: !Ref GuidewireS3CopyStateMachine
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  ExecutionThrottledAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'guidewire-stepfunctions-throttled-${Environment}'
+      AlarmDescription: Alarm when Step Functions executions are throttled
+      Namespace: AWS/States
+      MetricName: ExecutionThrottled
+      Dimensions:
+        - Name: StateMachineArn
+          Value: !Ref GuidewireS3CopyStateMachine
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+# =============================================================================
+# OUTPUTS
+# =============================================================================
+Outputs:
+  StateMachineArn:
+    Description: ARN of the Step Functions State Machine
+    Value: !Ref GuidewireS3CopyStateMachine
+    Export:
+      Name: !Sub '${AWS::StackName}-StateMachineArn'
+
+  StateMachineName:
+    Description: Name of the Step Functions State Machine
+    Value: !GetAtt GuidewireS3CopyStateMachine.Name
+    Export:
+      Name: !Sub '${AWS::StackName}-StateMachineName'
+
+  LogGroupArn:
+    Description: ARN of the CloudWatch Log Group
+    Value: !GetAtt StateMachineLogGroup.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-LogGroupArn'
+
+  ConsoleUrl:
+    Description: URL to view the state machine in the AWS Console
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/states/home?region=${AWS::Region}#/statemachines/view/${GuidewireS3CopyStateMachine}'
